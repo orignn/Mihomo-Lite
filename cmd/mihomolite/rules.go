@@ -120,7 +120,9 @@ func (a *Application) RuleTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "测试类型必须是目标地址或进程"})
 		return
 	}
+	a.backupFiles.RLock()
 	rules, err := a.loadCustomRules()
+	a.backupFiles.RUnlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: err.Error()})
 		return
@@ -340,7 +342,11 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 	}
 	a.mu.Lock()
 	runtime, running := a.runtime, a.core != nil
+	tun := running && a.core.tun != nil
 	a.mu.Unlock()
+	if tun {
+		return errors.New("请先断开 TUN，再保存并应用自定义规则")
+	}
 	if running {
 		policies, err := a.fetchPolicies(ctx, runtime)
 		if err != nil {
@@ -352,7 +358,7 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 		}
 		for _, rule := range rules {
 			if rule.Enabled && !allowed[rule.Policy] {
-				return fmt.Errorf("策略“%s”不存在或未加载，请检查规则集状态", rule.Policy)
+				return errors.New("存在自定义规则引用了未加载或不存在的策略，请检查规则集状态")
 			}
 		}
 	}
@@ -361,13 +367,19 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 		return err
 	}
 	content = append(content, '\n')
+	if err := checkBackupPath(a.customRulesPath()); err != nil {
+		return errors.New("自定义规则路径不安全，未保存")
+	}
 	if running {
 		if err := a.applyRules(ctx, runtime, rules); err != nil {
 			return err
 		}
 	}
-	if err := atomicWrite(a.customRulesPath(), content, 0o600); err != nil {
-		return fmt.Errorf("保存自定义规则失败: %w", err)
+	a.backupFiles.Lock()
+	writeErr := atomicWrite(a.customRulesPath(), content, 0o600)
+	a.backupFiles.Unlock()
+	if writeErr != nil {
+		return fmt.Errorf("保存自定义规则失败: %w", writeErr)
 	}
 	a.logger.Info("自定义规则已保存", "count", countEnabledRules(rules))
 	return nil
@@ -526,15 +538,27 @@ func (a *Application) fetchPolicies(ctx context.Context, runtime RuntimeConfig) 
 }
 
 func (a *Application) applyRules(ctx context.Context, runtime RuntimeConfig, rules []CustomRule) error {
-	source, err := os.ReadFile(filepath.Join(a.dataDir, "source.yaml"))
+	a.mu.Lock()
+	session, panel := a.core, a.panelProxy
+	var configGeneration uint64
+	if session != nil {
+		configGeneration = session.configGeneration
+	}
+	a.mu.Unlock()
+	profile, source, err := a.readSelectedProfileSource()
 	if err != nil {
 		return errors.New("找不到原始 YAML 配置，请先导入")
 	}
-	_, rendered, err := a.prepareConfigWithRules(source, runtime, rules)
+	_, rendered, err := a.prepareProfileConfig(source, profile.ID, runtime, rules, nil)
 	if err != nil {
 		return err
 	}
-	if err := a.testConfig(rendered); err != nil {
+	if a.profileConfigTest != nil {
+		err = a.profileConfigTest(ctx, rendered)
+	} else {
+		err = a.testConfig(rendered)
+	}
+	if err != nil {
 		return fmt.Errorf("合并后的配置校验失败，旧配置未改变: %w", err)
 	}
 	runtimePath := filepath.Join(a.dataDir, "runtime.yaml")
@@ -544,6 +568,18 @@ func (a *Application) applyRules(ctx context.Context, runtime RuntimeConfig, rul
 	if err := a.localAPI(ctx, runtime, http.MethodPut, "/configs?force=true", map[string]string{"path": runtimePath}, nil); err != nil {
 		return fmt.Errorf("热重载失败，规则未保存；请稍后重试或重新连接: %w", err)
 	}
+	a.mu.Lock()
+	// The panel observer counts successful /configs writes. Another overlapping
+	// load makes the result ambiguous; leave its identity unknown in that case.
+	if panel != nil {
+		configGeneration++
+	}
+	if session != nil && a.core == session && a.panelProxy == panel && !session.stopping && session.configGeneration == configGeneration {
+		session.profile = profile
+		a.clearAppliedProfilePending(profile.ID)
+		a.broadcastLocked()
+	}
+	a.mu.Unlock()
 	a.logger.Info("自定义规则已热重载", "count", countEnabledRules(rules))
 	return nil
 }
@@ -571,8 +607,8 @@ func (a *Application) localAPI(ctx context.Context, runtime RuntimeConfig, metho
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("mihomo API 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(message)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("mihomo API 返回状态码 %d", resp.StatusCode)
 	}
 	if result != nil {
 		return json.NewDecoder(resp.Body).Decode(result)
@@ -581,7 +617,9 @@ func (a *Application) localAPI(ctx context.Context, runtime RuntimeConfig, metho
 }
 
 func (a *Application) enabledRuleCount() int {
+	a.backupFiles.RLock()
 	rules, err := a.loadCustomRules()
+	a.backupFiles.RUnlock()
 	if err != nil {
 		return 0
 	}

@@ -23,6 +23,7 @@ $result = [ordered]@{
     Reason = $null
     TargetProcessId = $TargetProcessId
     TargetWindow = $null
+    TargetWindowClass = $null
     ExpectedTooltip = $ExpectedTooltip
     ObservedTooltip = $null
     TooltipSource = $null
@@ -302,7 +303,13 @@ public static class MihomoLiteTrayInspectNative {
         }
         return result.ToArray();
     }
-    public static IntPtr Systray(uint processId) { foreach(var window in ClassWindows("SystrayClass",false)) if (Owner(window)==processId) return window; return IntPtr.Zero; }
+    public static IntPtr TrayHost(uint processId) {
+        // Prefer the owned Win32 host and keep diagnostic support for pre-0.6.55 builds.
+        foreach (string cls in new[]{"MihomoLiteTrayHost","SystrayClass"}) {
+            foreach (var window in ClassWindows(cls,false)) if (Owner(window)==processId) return window;
+        }
+        return IntPtr.Zero;
+    }
     public static IntPtr[] TaskbarWindows() { var windows=new List<IntPtr>(); windows.AddRange(ClassWindows("Shell_TrayWnd",true)); windows.AddRange(ClassWindows("Shell_SecondaryTrayWnd",true)); return windows.ToArray(); }
     public static bool OverflowOpen() { return ClassWindows("NotifyIconOverflowWindow",true).Length>0 || ClassWindows("TopLevelWindowForOverflowXamlIsland",true).Length>0; }
     public static bool OverflowClassKnown() { return ClassWindows("NotifyIconOverflowWindow",false).Length>0 || ClassWindows("TopLevelWindowForOverflowXamlIsland",false).Length>0; }
@@ -354,9 +361,10 @@ public static class MihomoLiteTrayInspectNative {
     $originalCursor = [MihomoLiteTrayInspectNative]::Cursor()
     $result.OriginalCursor = [ordered]@{ X = $originalCursor.X; Y = $originalCursor.Y }
     $result.OriginalOverflowOpen = [MihomoLiteTrayInspectNative]::OverflowOpen()
-    $hwnd = [MihomoLiteTrayInspectNative]::Systray([uint32]$TargetProcessId)
-    if ($hwnd -eq [IntPtr]::Zero) { throw 'No PID-owned SystrayClass HWND was found.' }
+    $hwnd = [MihomoLiteTrayInspectNative]::TrayHost([uint32]$TargetProcessId)
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'No PID-owned MihomoLiteTrayHost or legacy SystrayClass HWND was found.' }
     $result.TargetWindow = '0x' + $hwnd.ToInt64().ToString('x')
+    $result.TargetWindowClass = [MihomoLiteTrayInspectNative]::WindowClass($hwnd)
 
     try {
         foreach ($assembly in @('WindowsBase', 'UIAutomationTypes', 'UIAutomationClient')) {

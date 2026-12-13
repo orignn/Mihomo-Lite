@@ -62,7 +62,7 @@ func (a *Application) prepareConfigWithRules(content []byte, runtime RuntimeConf
 func (a *Application) prepareConfigBase(content []byte, runtime RuntimeConfig, custom []CustomRule) (RuntimeConfig, []byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(content, &doc); err != nil {
-		return runtime, nil, fmt.Errorf("YAML 格式错误: %w", err)
+		return runtime, nil, errors.New("YAML 格式错误，请检查配置语法")
 	}
 	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 		return runtime, nil, errors.New("配置必须是 mihomo / Clash YAML 映射，不能直接粘贴 Base64 订阅")
@@ -72,6 +72,9 @@ func (a *Application) prepareConfigBase(content []byte, runtime RuntimeConfig, c
 		return runtime, nil, err
 	}
 	doc.Content[0] = root
+	if err := validateConfigProviderPaths(root); err != nil {
+		return runtime, nil, err
+	}
 	if err := enforceLoopbackDNS(root); err != nil {
 		return runtime, nil, err
 	}
@@ -139,7 +142,7 @@ func (a *Application) prepareConfigBase(content []byte, runtime RuntimeConfig, c
 		}
 	}
 
-	for _, key := range []string{"port", "socks-port", "mixed-port", "redir-port", "tproxy-port", "allow-lan", "bind-address", "external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "external-ui", "external-ui-name", "external-ui-url", "secret"} {
+	for _, key := range []string{"port", "socks-port", "mixed-port", "redir-port", "tproxy-port", "allow-lan", "bind-address", "external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "external-controller-cors", "external-doh-server", "external-ui", "external-ui-name", "external-ui-url", "secret", "geox-url", "geo-auto-update", "geo-update-interval"} {
 		deleteMapping(root, key)
 	}
 	setScalar(root, "mixed-port", strconv.Itoa(mixedPort), "!!int")
@@ -148,6 +151,7 @@ func (a *Application) prepareConfigBase(content []byte, runtime RuntimeConfig, c
 	setScalar(root, "external-controller", "127.0.0.1:"+strconv.Itoa(backendPort))
 	setScalar(root, "external-ui", filepath.ToSlash(filepath.Join(a.dataDir, "ui")))
 	setScalar(root, "secret", secret)
+	setScalar(root, "geo-auto-update", "false", "!!bool")
 	if err := ensureUnifiedProxy(root); err != nil {
 		return runtime, nil, err
 	}
@@ -299,13 +303,78 @@ func (a *Application) testConfigIsolatedContext(parent context.Context, content 
 		if strings.Contains(message, "Can't find MMDB") || strings.Contains(message, "can't download MMDB") {
 			return errors.New("此配置包含 GEOIP 规则，但本机缺少 GeoIP 数据库且下载失败。请先连接可用代理后重试，或手动将 geoip.metadb 放入 data 目录")
 		}
-		if len(message) > 1600 {
-			message = message[len(message)-1600:]
+		return errors.New("mihomo 拒绝此配置，请检查配置语法、节点参数、规则目标或本地资源")
+	}
+	return nil
+}
+
+// Provider files must stay inside a dedicated, non-reserved subdirectory under
+// dataDir so untrusted subscriptions cannot overwrite UI assets or launcher state.
+var reservedProviderTopDirs = map[string]bool{
+	"ui":                     true,
+	"profiles":               true,
+	"backup-import-recovery": true,
+	"tray-webview2":          true,
+	"tun":                    true,
+	"tun-update":             true,
+	"runtime":                true,
+	"logs":                   true,
+}
+
+func validateProviderResourcePath(raw string) (string, error) {
+	path := strings.TrimSpace(raw)
+	if path == "" || filepath.IsAbs(path) || strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || strings.ContainsAny(path, ":\x00") {
+		return "", errors.New("provider 本地路径无效：必须使用受限子目录内的相对路径")
+	}
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("provider 本地路径包含非法控制字符")
 		}
-		if message == "" {
-			message = err.Error()
+	}
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." || part == "~" {
+			return "", errors.New("provider 本地路径不允许越出数据目录")
 		}
-		return fmt.Errorf("mihomo 拒绝此配置: %s", message)
+	}
+	normalized := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(path, "\\", "/")))
+	slash := filepath.ToSlash(normalized)
+	if slash == "." || slash == ".." || strings.HasPrefix(slash, "../") || strings.HasPrefix(slash, "/") {
+		return "", errors.New("provider 本地路径不允许越出数据目录")
+	}
+	parts := strings.Split(slash, "/")
+	if len(parts) < 2 {
+		return "", errors.New("provider 本地路径必须位于独立子目录内（例如 ./providers/ 或 ./ruleset/）")
+	}
+	top := strings.ToLower(parts[0])
+	if reservedProviderTopDirs[top] || strings.HasPrefix(top, ".") {
+		return "", errors.New("provider 本地路径不能指向受保护的应用或面板目录")
+	}
+	return normalized, nil
+}
+
+func validateConfigProviderPaths(root *yaml.Node) error {
+	for _, section := range []string{"proxy-providers", "rule-providers"} {
+		providers := mappingValue(root, section)
+		if providers == nil {
+			continue
+		}
+		if providers.Kind != yaml.MappingNode {
+			return errors.New(section + " 必须为 YAML 映射")
+		}
+		for i := 1; i < len(providers.Content); i += 2 {
+			provider := providers.Content[i]
+			if provider.Kind != yaml.MappingNode {
+				return errors.New(section + " 条目必须为 YAML 映射")
+			}
+			if field := mappingValue(provider, "path"); field != nil {
+				if field.Kind != yaml.ScalarNode {
+					return errors.New(section + " 的 path 必须为字符串")
+				}
+				if _, err := validateProviderResourcePath(field.Value); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }

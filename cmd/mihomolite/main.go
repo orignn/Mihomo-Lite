@@ -10,10 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,53 +25,69 @@ type Application struct {
 	baseDir  string
 	dataDir  string
 	logsDir  string
+	logs     *sessionLogSet
 	config   *Settings
 	logger   *slog.Logger
 	logStore *LogStore
 	events   *EventHub
 	proxy    systemProxy
+	trayCard *trayCardSession
 
-	mu                    sync.Mutex
-	coreControl           sync.Mutex
-	connectionPolicy      connectionPolicyRuntime
-	componentUpdates      *componentUpdateManager
-	shuttingDown          bool
-	operation             bool
-	operationDone         chan struct{}
-	subscriptionApplying  bool
-	lifecycleContext      context.Context
-	core                  *coreSession
-	corePID               int
-	runtime               RuntimeConfig
-	activePorts           *PortSettings // Immutable preferences for this program lifetime.
-	activeWebPort         int
-	panelProxy            *panelLifecycleProxy
-	proxyOn               bool
-	lastError             string
-	connectionError       string
-	lastMixedPort         int
-	profileRevision       atomic.Uint64
-	backupFiles           sync.RWMutex
-	backupRecoveryBlocked bool
-	lastBackupSnapshot    string
-	savedFileState        struct {
+	mu                       sync.Mutex
+	coreControl              sync.Mutex
+	connectionPolicy         connectionPolicyRuntime
+	connectionMode           string                      // Empty is the default system-proxy mode.
+	tunStart                 tunStartFunc                // Optional isolated lifecycle test seam.
+	tunRepair                func(context.Context) error // Optional isolated setup test seam.
+	tunSetupRunning          bool
+	tunRuleBootstrapPending  <-chan struct{} // Only owned process completion releases this gate.
+	tunCleanupUnconfirmed    bool            // Remains blocked unless an eligible read-only recheck succeeds.
+	tunCleanupTarget         tunSessionIdentity
+	tunCleanupRechecking     bool
+	tunCleanupDeferred       tunSessionIdentity
+	tunCleanupDeferredClean  uint8
+	tunCleanupNote           string
+	tunCleanupMatch          tunAdapterMatch
+	tunCleanupAttributeStop  bool
+	tunCleanupProbe          func(tunSessionIdentity) tunNetworkObservation          // Optional isolated test seam.
+	tunMatchProbe            func(tunSessionIdentity, bool) (tunAdapterMatch, error) // Optional isolated test seam.
+	tunDNSFlush              func() error                                            // Optional isolated test seam.
+	componentUpdates         *componentUpdateManager
+	shuttingDown             bool
+	operation                bool
+	operationDone            chan struct{}
+	subscriptionApplying     bool
+	lifecycleContext         context.Context
+	core                     *coreSession
+	corePID                  int
+	runtime                  RuntimeConfig
+	activePorts              *PortSettings // Immutable preferences for this program lifetime.
+	activeWebPort            int
+	panelProxy               *panelLifecycleProxy
+	proxyOn                  bool
+	lastError                string
+	connectionError          string
+	lastMixedPort            int
+	profileRevision          atomic.Uint64
+	backupFiles              sync.RWMutex
+	profileConfigTest        func(context.Context, []byte) error // Optional isolated validator seam for package tests.
+	backupRecoveryBlocked    bool
+	lastBackupSnapshot       string
+	lastLocalRecoveryJournal string
+	savedFileState           struct {
 		profiles, rules    int
 		hasConfig, pending bool
 	}
 }
 
 func main() {
-	if len(os.Args) == 5 && os.Args[1] == "--console-helper" {
-		parentPID, err := strconv.Atoi(os.Args[2])
-		if err != nil || parentPID <= 0 {
-			os.Exit(1)
-		}
-		if err := runConsoleHelper(parentPID, os.Args[3], os.Args[4]); err != nil {
-			os.Exit(1)
-		}
-		return
+	if len(os.Args) > 1 && os.Args[1] == "--tun-helper" {
+		os.Exit(runTunHelper(os.Args[2:]))
 	}
-	detachConsole()
+	if len(os.Args) > 1 && os.Args[1] == tunBootstrapVerb {
+		os.Exit(runTunSetupBootstrap(os.Args[2:]))
+	}
+	detachInheritedConsole()
 	exe, err := os.Executable()
 	must(err)
 	baseDir := filepath.Dir(exe)
@@ -106,42 +120,52 @@ func main() {
 		return
 	}
 	defer release()
-	must(os.MkdirAll(filepath.Join(baseDir, "data"), 0o755))
-
-	releaseRecoveryGuard, err := acquireProxyRecoveryGuard()
-	must(err)
+	// Open the timestamped launcher session before data/recovery/settings work so
+	// every owned launcher run has a durable first line, including early errors.
+	must(os.MkdirAll(filepath.Join(baseDir, "logs"), 0o755))
+	logsDir := filepath.Join(baseDir, "logs")
+	logStore := NewLogStore(200)
+	appLogSet := newSessionLogSet(logsDir)
+	appLog, launcherSession, logErr := appLogSet.launcherWriter()
+	if logErr != nil {
+		must(errors.New("无法打开启动器日志: " + logErr.Error()))
+	}
+	defer appLogSet.stop(launcherSession)
+	must(writeLogHeader(appLog, "Launcher", time.Now()))
+	logger := slog.New(multiHandler{handlers: []slog.Handler{logStore, newPrettyFileHandler(appLog, nil)}})
+	startupMust := func(stage string, err error) {
+		if err != nil {
+			logger.Error("launcher startup initialization failed", "stage", stage, "error", err)
+			must(err)
+		}
+	}
+	startupMust("data directory", os.MkdirAll(filepath.Join(baseDir, "data"), 0o755))
+	releaseRecoveryGuard, err := acquireApplicationProxyRecoveryGuard()
+	startupMust("proxy recovery guard", err)
 	defer releaseRecoveryGuard()
 	startupProxy := newApplicationProxy()
 	var recoveryErr error
 	if recoverable, ok := startupProxy.(recoverableSystemProxy); ok {
 		recoveryErr = recoverable.InitializeRecovery(filepath.Join(baseDir, "data"))
 	}
-	must(os.MkdirAll(filepath.Join(baseDir, "logs"), 0o755))
 	// Recovery precedes settings parsing, migration and listener setup.
 	backupRecovery := &Application{baseDir: baseDir, dataDir: filepath.Join(baseDir, "data")}
-	must(backupRecovery.recoverInterruptedBackupImports())
+	startupMust("backup recovery", backupRecovery.recoverInterruptedBackupImports())
 	settings, err := LoadSettings(filepath.Join(baseDir, "launcher.json"))
-	must(err)
+	startupMust("settings", err)
 	// The command line can force silence for one launch. Otherwise remember
 	// the user's normal-start preference; autostart always passes --silent.
 	silent = silent || settings.SilentStart
 	settings.AutoStart, err = readAutoStartEnabled()
-	must(err)
-	logStore := NewLogStore(200)
-	logger := slog.New(logStore)
+	startupMust("autostart preference", err)
 	app := &Application{
 		baseDir: baseDir,
 		dataDir: filepath.Join(baseDir, "data"),
-		logsDir: filepath.Join(baseDir, "logs"),
+		logsDir: logsDir,
+		logs:    appLogSet,
 		config:  settings,
 		logger:  logger, logStore: logStore, events: NewEventHub(),
 		proxy: startupProxy,
-	}
-	appLog, logErr := os.OpenFile(filepath.Join(app.logsDir, "launcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if logErr == nil {
-		_, _ = fmt.Fprintf(appLog, "\n[%s] launcher %s start\n", time.Now().Format(time.RFC3339), AppVersion)
-		defer appLog.Close()
-		app.logger = slog.New(multiHandler{handlers: []slog.Handler{logStore, slog.NewTextHandler(appLog, nil)}})
 	}
 	if err := app.initComponentUpdates(); err != nil {
 		app.connectionError = "组件更新恢复未完成，请检查组件更新记录"
@@ -164,42 +188,42 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	app.lifecycleContext = ctx
+	ln, err := app.listenWeb()
+	startupMust("web listener", err)
+	webHost := ln.Addr().String()
+	url := "http://" + webHost + "/"
+	session, err := newTrayCardSession(webHost)
+	if err != nil {
+		app.logger.Warn("未能启用托盘卡片，保留原生菜单", "error", err)
+	} else {
+		session.invoke = func(action string) error { return app.runTrayCardAction(action, url, stop) }
+		app.trayCard = session
+	}
 	shutdownDone := make(chan struct{})
-	server := &http.Server{Addr: settings.Listen, Handler: app.Routes(), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Addr: webHost, Handler: app.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		app.mu.Lock()
-		app.shuttingDown = true
-		app.mu.Unlock()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			_ = server.Close()
-		}
+		_ = app.shutdownHTTP(server, 15*time.Second)
 	}()
+	trayDone := make(chan struct{})
 	go func() {
-		select {
-		case <-ctx.Done():
-		case <-consoleSignal:
-			stop()
-		}
-		// The main goroutine performs cleanup once after Serve returns.
-		// Concurrent Stop calls could restore the proxy and then disable it again.
+		defer close(trayDone)
+		runTray(ctx, app, url, stop)
 	}()
-
-	ln, err := app.listenWeb()
-	must(err)
-	url := "http://" + settings.Listen + "/"
-	must(setCloseToTray(settings.CloseToTray))
-	must(initConsoleController(url, app.logger))
-	go watchShowEvent(showEvent)
-	go runTray(app, settings, stop)
-	if !silent {
-		showConsoleWindow()
-	}
-	if os.Getenv("MIHOMOLITE_NO_BROWSER") != "1" && !silent {
-		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	if os.Getenv("MIHOMOLITE_NO_BROWSER") != "1" {
+		showDone := make(chan struct{})
+		go func() {
+			defer close(showDone)
+			watchShowEvent(ctx, showEvent, url)
+		}()
+		defer func() {
+			stop()
+			<-showDone // No waiting on the Win32 handle once it is closed.
+		}()
+		if !silent {
+			openURL(url)
+		}
 	}
 	updatesDone := make(chan struct{})
 	go func() {
@@ -207,18 +231,45 @@ func main() {
 		app.runSubscriptionUpdates(ctx)
 	}()
 	app.startConnectionPolicy(ctx)
-	err = server.Serve(ln)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		must(err)
+	var serveErr error
+	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		serveErr = err
+		app.logger.Error("管理服务异常退出", "error", err)
 	}
 	stop()
-	app.stopConnectionPolicy()
-	<-updatesDone
-	<-shutdownDone
-	app.waitForOperation()
-	if err := app.Stop(); err != nil {
+	if err := app.finishShutdown(updatesDone, shutdownDone); err != nil {
 		app.logger.Error("退出清理未完成，已保留恢复记录；下次启动请打开连接诊断", "error", err)
 	}
+	select {
+	case <-trayDone:
+	case <-time.After(3 * time.Second):
+		app.logger.Warn("托盘窗口清理超时")
+	}
+	if serveErr != nil {
+		must(serveErr)
+	}
+}
+
+func (a *Application) shutdownHTTP(server *http.Server, timeout time.Duration) error {
+	a.mu.Lock()
+	a.shuttingDown = true
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := server.Shutdown(ctx)
+	if err != nil {
+		_ = server.Close()
+	}
+	return err
+}
+
+// finishShutdown is called once, after Serve returns, to restore the proxy and stop the core.
+func (a *Application) finishShutdown(updatesDone, shutdownDone <-chan struct{}) error {
+	a.stopConnectionPolicy()
+	<-updatesDone
+	<-shutdownDone
+	a.waitForOperation()
+	return a.Stop()
 }
 
 func must(err error) {
@@ -239,7 +290,14 @@ func (a *Application) State() State {
 }
 
 func (a *Application) stateLocked() State {
-	running := a.core != nil && a.core.cmd.Process != nil && processExists(a.corePID)
+	mode := a.connectionModeLocked()
+	running := a.core != nil && (a.core.tun != nil || a.core.cmd != nil && a.core.cmd.Process != nil && processExists(a.corePID))
+	panelReady := fileExists(filepath.Join(a.dataDir, "ui", "index.html"))
+	coreReady := fileExists(filepath.Join(a.baseDir, "runtime", coreExecutable))
+	profile := profileIdentity{}
+	if running && a.core.ready {
+		profile = a.core.profile
+	}
 	if a.backupFiles.TryRLock() {
 		a.savedFileState.profiles = a.profileCount()
 		a.savedFileState.rules = a.enabledRuleCount()
@@ -247,23 +305,37 @@ func (a *Application) stateLocked() State {
 		a.savedFileState.pending = fileExists(a.pendingProfilePath())
 		a.backupFiles.RUnlock()
 	}
+	proxyError := ""
+	if mode == connectionModeSystem {
+		proxyError = a.proxy.LastError()
+	}
+	trayAppearance := ""
+	if a.trayCard != nil {
+		trayAppearance = a.trayCard.appearance
+	}
 	return State{
 		RuntimeSettings: a.runtimeSettingsLocked(),
 		ConnectionRetry: a.connectionRetryStateLocked(),
-		Running:         running, PID: a.corePID, Busy: a.operation,
-		ProxyEnabled: running && a.proxyOn, ProxyError: a.proxy.LastError(),
+		ConnectionMode:  mode, TunEnabled: running && a.core.tun != nil && a.core.ready && !a.core.stopping,
+		CanRepairTun: a.canRepairTunLocked(), TunSetupRunning: a.tunSetupRunning,
+		Running: running, PID: a.corePID, Busy: a.operation,
+		ProxyEnabled: running && mode == connectionModeSystem && a.proxyOn, ProxyError: proxyError,
 		ConfigName: a.config.ConfigName, HasConfig: a.savedFileState.hasConfig,
-		CoreReady:  fileExists(filepath.Join(a.baseDir, "runtime", coreExecutable)),
-		PanelReady: fileExists(filepath.Join(a.dataDir, "ui", "index.html")),
-		PanelURL:   a.runtime.PanelURL, HasPanelURL: running && a.runtime.PanelURL != "",
+		RunningProfileID: profile.ID, RunningProfileName: profile.Name,
+		CoreReady:  coreReady,
+		PanelReady: panelReady,
+		PanelURL:   a.runtime.PanelURL, HasPanelURL: running && a.core.ready && !a.core.stopping && a.runtime.PanelURL != "",
 		APIPort: a.runtime.APIPort, MixedPort: a.runtime.MixedPort,
 		LastError: a.lastError, ConnectionError: a.connectionError, Version: AppVersion,
-		CanImport: !running && !a.operation, CanConnect: !running && !a.operation && fileExists(filepath.Join(a.dataDir, "source.yaml")) && fileExists(filepath.Join(a.baseDir, "runtime", coreExecutable)) && fileExists(filepath.Join(a.dataDir, "ui", "index.html")),
-		CanDisconnect:   (running || a.connectionPolicy.waiting || a.connectionPolicy.attempting) && !a.shuttingDown && (!a.operation || a.connectionPolicy.waiting || a.connectionPolicy.attempting),
+		CanImport: !running && !a.operation, CanConnect: !running && !a.operation && !a.tunRuleBootstrapCleanupPendingLocked() && !a.tunCleanupUnconfirmed && a.savedFileState.hasConfig && coreReady && (mode == connectionModeTun || panelReady),
+		CanDisconnect:   !a.shuttingDown && (mode == connectionModeTun && a.operation && a.connectionPolicy.wanted || (running || a.connectionPolicy.waiting || a.connectionPolicy.attempting) && (!a.operation || a.connectionPolicy.waiting || a.connectionPolicy.attempting)),
 		CustomRules:     a.savedFileState.rules,
 		ProfileCount:    a.savedFileState.profiles,
 		ProfilePending:  a.savedFileState.pending,
 		ProfileRevision: a.profileRevision.Load(),
+
+		TrayAppearance:          trayAppearance,
+		TrayAppearanceAvailable: a.trayCard != nil,
 	}
 }
 
@@ -295,6 +367,10 @@ func (a *Application) beginLocked() error {
 func (a *Application) finish(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.finishLocked(err)
+}
+
+func (a *Application) finishLocked(err error) {
 	if err != nil {
 		a.lastError = err.Error()
 		a.logger.Error("操作失败", "error", err)
@@ -327,9 +403,15 @@ func (a *Application) broadcastLocked() { a.events.Publish(a.stateLocked()) }
 
 func (a *Application) Routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", a.handleIndex)
+	mux.HandleFunc("GET /{$}", a.handleIndex)
+	mux.HandleFunc("GET /tray", serveTrayCard)
+	mux.HandleFunc("GET /tray.js", serveTrayCardScript)
+	mux.HandleFunc("POST /api/tray/action", a.handleTrayCardAction)
+	mux.HandleFunc("PUT /api/tray/appearance", a.handleTrayCardAppearance)
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/diagnostics", a.handleDiagnostics)
+	mux.HandleFunc("POST /api/tun/recheck-cleanup", a.handleTunCleanupRecheck)
+	mux.HandleFunc("POST /api/tun/setup", a.handleTunSetup)
 	mux.HandleFunc("POST /api/repair-proxy", a.handleRepairProxy)
 	mux.HandleFunc("POST /api/restore-proxy", a.handleRestoreProxy)
 	mux.HandleFunc("POST /api/recovery/keep-current-proxy", a.handleKeepCurrentProxy)
@@ -354,18 +436,19 @@ func (a *Application) Routes() http.Handler {
 	mux.HandleFunc("GET /api/core-logs", a.handleCoreLogs)
 	mux.HandleFunc("PUT /api/rules", a.Rules)
 	mux.HandleFunc("POST /api/import", a.handleImport)
+	mux.HandleFunc("PUT /api/connection-mode", a.handleConnectionMode)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
 	mux.HandleFunc("POST /api/disconnect", a.handleDisconnect)
 	mux.HandleFunc("POST /api/reconnect", a.handleReconnect)
 	mux.HandleFunc("GET /api/panel-secret", a.handlePanelSecret)
+	mux.HandleFunc("GET /api/nodes/proxies", a.handleNodesProxies)
+	mux.HandleFunc("PUT /api/nodes/select", a.handleNodesSelect)
+	mux.HandleFunc("POST /api/nodes/delay", a.handleNodesDelay)
+	mux.HandleFunc("GET /api/nodes/connections", a.handleNodesConnections)
 	mux.HandleFunc("GET /api/settings", a.handleSettings)
 	mux.HandleFunc("PUT /api/settings", a.handleSettings)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if host != "127.0.0.1" && host != "localhost" && host != "[::1]" && host != "::1" {
+		if !isLoopbackHost(r.Host) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -418,12 +501,22 @@ func sameRequestOrigin(r *http.Request) bool {
 	return strings.EqualFold(origin.Hostname(), target.Hostname()) && originPort == targetPort
 }
 
+func isLoopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+}
+
 func (a *Application) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
 	_, _ = w.Write([]byte(indexHTML))
 }
 
@@ -431,10 +524,27 @@ func (a *Application) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.State())
 }
 func (a *Application) handleLogs(w http.ResponseWriter, r *http.Request) {
+	// Preserve the original in-memory JSON list for existing callers. The
+	// panel requests the current file tail so raw mode and copy match disk.
+	if r.URL.Query().Get("format") == "text" {
+		a.writeLogSnapshot(w, "launcher")
+		return
+	}
+	if path := a.sessionLogs().path("launcher"); path != "" {
+		w.Header().Set("X-Mihomo-Log-Session", filepath.Base(path))
+	}
 	writeJSON(w, http.StatusOK, a.logStore.Entries())
 }
 
-func (a *Application) handleEvents(w http.ResponseWriter, r *http.Request) { a.events.ServeHTTP(w, r) }
+func (a *Application) handleEvents(w http.ResponseWriter, r *http.Request) {
+	// Server.Shutdown waits for active requests; it does not cancel them. Tie
+	// only the long-lived SSE handler to launcher exit, not all HTTP requests.
+	var shutdown <-chan struct{}
+	if a.lifecycleContext != nil {
+		shutdown = a.lifecycleContext.Done()
+	}
+	a.events.serveHTTP(w, r, shutdown)
+}
 
 func (a *Application) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if err := a.requestConnect(); err != nil {
@@ -505,12 +615,17 @@ func (a *Application) handleImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Application) handleCoreLogs(w http.ResponseWriter, r *http.Request) {
-	text, err := readFileTail(filepath.Join(a.logsDir, "mihomo.log"), 256<<10)
+	a.writeLogSnapshot(w, "mihomo")
+}
+
+func (a *Application) writeLogSnapshot(w http.ResponseWriter, kind string) {
+	w.Header().Set("Cache-Control", "no-store")
+	text, name, err := a.sessionLogs().snapshot(kind)
 	if err != nil && !os.IsNotExist(err) {
-		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: err.Error()})
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "无法读取当前日志文件"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+	writeJSON(w, http.StatusOK, map[string]string{"text": text, "file": name})
 }
 
 func readFileTail(path string, maxBytes int64) (string, error) {

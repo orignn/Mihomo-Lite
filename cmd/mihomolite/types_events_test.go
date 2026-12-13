@@ -15,10 +15,10 @@ func TestEventHubSlowClientKeepsLatestSettings(t *testing.T) {
 	ch := make(chan State, 1)
 	h.clients[1] = ch
 	for i := 0; i < 500; i++ {
-		h.Publish(State{PID: i, RuntimeSettings: RuntimeSettings{CloseToTray: i%2 == 0}})
+		h.Publish(State{PID: i, RuntimeSettings: RuntimeSettings{SilentStart: i%2 == 0}})
 	}
 	got := <-ch
-	if got.PID != 499 || got.CloseToTray {
+	if got.PID != 499 || got.SilentStart {
 		t.Fatalf("slow client retained stale snapshot: %+v", got)
 	}
 	if len(ch) != 0 {
@@ -33,7 +33,7 @@ func TestEventHubInitialSubscriptionDoesNotLoseSettings(t *testing.T) {
 	h.current = func() State {
 		close(entered)
 		<-release
-		return State{RuntimeSettings: RuntimeSettings{CloseToTray: false}}
+		return State{RuntimeSettings: RuntimeSettings{SilentStart: false}}
 	}
 	server := httptest.NewServer(http.HandlerFunc(h.ServeHTTP))
 	defer server.Close()
@@ -48,7 +48,7 @@ func TestEventHubInitialSubscriptionDoesNotLoseSettings(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("current snapshot not requested")
 	}
-	h.Publish(State{Version: "newest", RuntimeSettings: RuntimeSettings{AutoStart: true, CloseToTray: true}})
+	h.Publish(State{Version: "newest", RuntimeSettings: RuntimeSettings{AutoStart: true, SilentStart: true}})
 	close(release)
 	var r result
 	select {
@@ -70,7 +70,7 @@ func TestEventHubInitialSubscriptionDoesNotLoseSettings(t *testing.T) {
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Version != "newest" || !got.AutoStart || !got.CloseToTray {
+		if got.Version != "newest" || !got.AutoStart || !got.SilentStart {
 			t.Fatalf("subscription gap lost latest state: %+v", got)
 		}
 		return

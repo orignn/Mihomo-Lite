@@ -9,7 +9,9 @@ $run = Join-Path $root ('.cache/tests/package-geodata/' + [guid]::NewGuid().ToSt
 $fixture = Join-Path $run 'fixture'
 $script:Workspace = $fixture
 New-Item -ItemType Directory -Path (Join-Path $fixture '.cache/downloads/release-geodata') -Force | Out-Null
-$before = @('MihomoLite.exe','CURRENT.json','release/current.json','launcher.json' | ForEach-Object {
+. (Join-Path $root 'tools/workspace-layout.ps1')
+$daily = Get-WorkspaceDailyLayout $root
+$before = @($daily.binary,'CURRENT.json','release/current.json',($daily.prefix+'launcher.json') | ForEach-Object {
     [ordered]@{path=$_;sha256=(Get-FileHash -LiteralPath (Join-Path $root $_) -Algorithm SHA256).Hash}
 })
 $tokens=$null; $parseErrors=$null

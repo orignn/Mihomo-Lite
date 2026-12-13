@@ -326,6 +326,114 @@ func TestSubscriptionUpdatePolicy304ValidMetadataAndValidationFailure(t *testing
 	}
 }
 
+func TestSubscriptionUpdatePolicy304MergesValidatedNodeInfo(t *testing.T) {
+	const validator = `"opt-036-fixture"`
+	const totalHeader = "total=100"
+	const initialFullHeader = "upload=1;total=100;expire=1900000000"
+	const nodeDate = "2028-02-29"
+	content := strings.Replace(testProfileYAML, "proxy-groups:", "  - name: 'Total: 120 B'\n    type: direct\n  - name: 'Expires: "+nodeDate+"'\n    type: direct\nproxy-groups:", 1)
+	for _, tc := range []struct {
+		name, initial   string
+		headers         []string
+		want            *subscriptionTraffic
+		legacyUnscanned bool
+	}{
+		{name: "same total keeps node date", initial: totalHeader, headers: []string{totalHeader}, want: &subscriptionTraffic{Total: nodeInfoInt(100), ExpireDate: nodeDate, Source: "mixed"}},
+		{name: "no header keeps entire snapshot and check time", initial: initialFullHeader},
+		{name: "invalid expiry blocks old expiry and node date", initial: initialFullHeader, headers: []string{"expire=invalid"}, want: &subscriptionTraffic{Total: nodeInfoInt(120), Source: "nodes"}},
+		{name: "all invalid fields clear snapshot even for legacy profiles", initial: totalHeader, headers: []string{"total=-1;expire=invalid"}, legacyUnscanned: true},
+		{name: "duplicates across header lines stay unknown", initial: totalHeader, headers: []string{"total=100;expire=1900000000", "TOTAL=100"}, want: &subscriptionTraffic{Expire: nodeInfoInt(1900000000), Source: "header"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", validator)
+				if requests.Add(1) == 1 {
+					if r.Header.Get("If-None-Match") != "" {
+						t.Error("initial 200 unexpectedly used a validator")
+					}
+					w.Header().Set("Subscription-Userinfo", tc.initial)
+					_, _ = w.Write([]byte(content))
+					return
+				}
+				if r.Header.Get("If-None-Match") != validator {
+					t.Error("304 request did not authenticate the saved content with its fixture validator")
+				}
+				for _, header := range tc.headers {
+					w.Header().Add("Subscription-Userinfo", header)
+				}
+				w.WriteHeader(http.StatusNotModified)
+			}))
+			t.Cleanup(server.Close)
+
+			a := newBackupTransactionApp(t)
+			validations := 0
+			a.profileConfigTest = func(context.Context, []byte) error { validations++; return nil }
+			ctx := context.Background()
+			if err := a.addSubscriptionWithPolicy(ctx, "OPT-036 fixture", server.URL, "direct", nil); err != nil {
+				t.Fatalf("initial 200 subscription import failed: %v", err)
+			}
+			store, err := a.loadProfileStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := store.ActiveID
+			index := profileIndex(store, id)
+			old := store.Profiles[index]
+			if !old.TrafficScanned || old.DownloadCache == nil || old.Traffic == nil || old.Traffic.Total == nil || *old.Traffic.Total != 100 {
+				t.Fatal("initial 200 did not commit the fixture cache and header quota")
+			}
+			if tc.initial == totalHeader && (old.Traffic.ExpireDate != nodeDate || old.Traffic.Source != "mixed") {
+				t.Fatal("initial 200 did not merge the node-provided date")
+			}
+			if tc.legacyUnscanned {
+				store.Profiles[index].TrafficScanned = false
+				if err := a.saveProfileStore(store); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := updatePolicyNonMetadataFiles(t, a, id)
+
+			if err := a.updateSubscription(ctx, id, "direct"); err != nil {
+				t.Fatalf("conditional subscription update failed: %v", err)
+			}
+			store, err = a.loadProfileStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := store.Profiles[profileIndex(store, id)]
+			if requests.Load() != 2 || validations != 2 || got.LastUpdate == nil || got.LastUpdate.Status != "unchanged" || got.UpdatedAt != old.UpdatedAt || !reflect.DeepEqual(got.DownloadCache, old.DownloadCache) {
+				t.Fatal("304 did not keep content status and cache after validating the saved YAML")
+			}
+			assertSubscriptionFilesEqual(t, before)
+			want := tc.want
+			if len(tc.headers) == 0 {
+				want = old.Traffic
+			} else if want != nil {
+				if got.Traffic == nil || !got.Traffic.CheckedAt.After(old.Traffic.CheckedAt) {
+					t.Fatal("new 304 metadata did not advance the check time")
+				}
+				want.CheckedAt = got.Traffic.CheckedAt
+			}
+			if !reflect.DeepEqual(got.Traffic, want) {
+				t.Errorf("304 traffic mismatch: got %+v; want %+v", got.Traffic, want)
+			}
+			if !got.TrafficScanned {
+				t.Error("304 with userinfo must prevent legacy node fallback from reviving rejected fields")
+			}
+			response, err := a.profileResponse()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, profile := range response.Profiles {
+				if profile.ID == id && !reflect.DeepEqual(profile.Traffic, want) {
+					t.Error("public profile response exposed different 304 traffic metadata")
+				}
+			}
+		})
+	}
+}
+
 func TestSubscriptionUpdatePolicyLocalEditUntrusted304AndCacheReset(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

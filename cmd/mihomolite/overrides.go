@@ -431,7 +431,10 @@ func (a *Application) saveOverrides(ctx context.Context, scope, id, text string)
 	if err := checkOverrideFilePath(a.overridesPath()); err != nil {
 		return 0, errors.New("覆写路径不安全，未保存")
 	}
-	if err := atomicWrite(a.overridesPath(), append(encoded, '\n'), 0o600); err != nil {
+	a.backupFiles.Lock()
+	writeErr := atomicWrite(a.overridesPath(), append(encoded, '\n'), 0o600)
+	a.backupFiles.Unlock()
+	if writeErr != nil {
 		return 0, errors.New("覆写提交失败，原覆写保持不变")
 	}
 	return count, nil
@@ -462,11 +465,8 @@ func (a *Application) offlineValidationInput(content []byte) ([]byte, map[string
 	}
 	resources := map[string][]byte{}
 	readResource := func(path string) ([]byte, error) {
-		if path == "" || filepath.IsAbs(path) || strings.ContainsAny(path, ":\x00") || strings.HasPrefix(path, "\\") {
-			return nil, errors.New("resource path")
-		}
-		normalized := filepath.Clean(filepath.FromSlash(path))
-		if normalized == "." || normalized == ".." || strings.HasPrefix(normalized, ".."+string(filepath.Separator)) {
+		normalized, err := validateProviderResourcePath(path)
+		if err != nil {
 			return nil, errors.New("resource path")
 		}
 		if checkOverrideFilePath(filepath.Join(a.dataDir, normalized)) != nil {

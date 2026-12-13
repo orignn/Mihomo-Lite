@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -177,7 +178,10 @@ func (a *Application) saveProfileStore(store profileStore) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(a.profileStorePath(), content, 0o600); err != nil {
+	a.backupFiles.Lock()
+	err = atomicWrite(a.profileStorePath(), content, 0o600)
+	a.backupFiles.Unlock()
+	if err != nil {
 		return err
 	}
 	a.profileRevision.Add(1)
@@ -191,6 +195,47 @@ func (a *Application) sourceYAMLPath() string {
 		return a.profileContentPath(store.ActiveID)
 	}
 	return filepath.Join(a.dataDir, "source.yaml")
+}
+
+// profileIdentity is a value snapshot, never a live lookup into the saved library.
+type profileIdentity struct {
+	ID   string
+	Name string
+}
+
+// Read the selected identity and bytes together so rendering never labels one
+// profile with another profile's current name or per-profile overrides.
+func (a *Application) readSelectedProfileSource() (profileIdentity, []byte, error) {
+	store, err := a.loadProfileStore()
+	if err != nil {
+		return profileIdentity{}, nil, err
+	}
+	profile := profileIdentity{}
+	path := filepath.Join(a.dataDir, "source.yaml")
+	if store.ActiveID != "" {
+		index := profileIndex(store, store.ActiveID)
+		if index < 0 {
+			return profileIdentity{}, nil, errors.New("当前配置不存在")
+		}
+		profile = profileIdentity{ID: store.ActiveID, Name: store.Profiles[index].Name}
+		path = a.profileContentPath(profile.ID)
+	} else {
+		a.mu.Lock()
+		if a.config != nil {
+			profile.Name = a.config.ConfigName
+		}
+		a.mu.Unlock()
+	}
+	content, err := os.ReadFile(path)
+	return profile, content, err
+}
+
+// A marker belongs to saved content still waiting to be applied. Never clear
+// another selection's marker or discard it merely because an attempt started.
+func (a *Application) clearAppliedProfilePending(id string) {
+	if content, err := os.ReadFile(a.pendingProfilePath()); err == nil && id != "" && strings.TrimSpace(string(content)) == id {
+		_ = os.Remove(a.pendingProfilePath())
+	}
 }
 
 func (a *Application) syncCurrentSource() error {
@@ -373,7 +418,11 @@ func (a *Application) validateProfileContentForID(ctx context.Context, id string
 	if err != nil {
 		return nil, err
 	}
-	if err := a.testConfigContext(ctx, rendered); err != nil {
+	if a.profileConfigTest != nil {
+		if err := a.profileConfigTest(ctx, rendered); err != nil {
+			return nil, err
+		}
+	} else if err := a.testConfigContext(ctx, rendered); err != nil {
 		return nil, err
 	}
 	return content, nil
@@ -384,6 +433,13 @@ func (a *Application) addLocalProfile(name, content string) error {
 	if err != nil {
 		return err
 	}
+	store, err := a.loadProfileStore()
+	if err != nil {
+		return err
+	}
+	if len(store.Profiles) >= 100 {
+		return errors.New("最多保存 100 个配置")
+	}
 	data, err := a.normalizeProfileInput([]byte(content), a.activeProfileTemplate())
 	if err != nil {
 		return err
@@ -393,31 +449,46 @@ func (a *Application) addLocalProfile(name, content string) error {
 		return err
 	}
 	id := newProfileID(data)
-	if err := atomicWrite(a.profileContentPath(id), data, 0o600); err != nil {
-		return err
-	}
-	store, err := a.loadProfileStore()
-	if err != nil {
-		return err
-	}
-	if len(store.Profiles) >= 100 {
-		return errors.New("最多保存 100 个配置")
-	}
 	now := time.Now().Format(time.RFC3339)
 	store.Profiles = append(store.Profiles, Profile{ID: id, Name: name, Source: "local", CreatedAt: now, UpdatedAt: now, Size: int64(len(data))})
 	store.ActiveID = id
-	if err := a.saveProfileStore(store); err != nil {
-		return err
+	encoded, err := encodeProfileStore(store)
+	if err != nil {
+		return errors.New("无法准备配置列表，未添加本地配置")
 	}
-	if err := atomicWrite(filepath.Join(a.dataDir, "source.yaml"), data, 0o600); err != nil {
-		return err
+	settings, err := a.settingsWithProfileName(name)
+	if err != nil {
+		return errors.New("无法准备本机配置名称，未添加本地配置")
 	}
-	if err := a.markProfilePending(id); err != nil {
-		return err
+	a.mu.Lock()
+	running := a.core != nil
+	a.mu.Unlock()
+	pending := backupFileChange{Path: "pending-profile", Remove: !running}
+	if running {
+		pending.Content = []byte(id)
 	}
-	if err := a.setConfigName(name); err != nil {
-		return err
+	changes := []backupFileChange{
+		{Path: "profiles/" + id + ".yaml", Content: data},
+		{Path: "source.yaml", Content: data},
+		{Path: "@launcher.json", Content: settings},
+		pending,
+		{Path: "profiles.json", Content: encoded},
 	}
+	if checkBackupPath(a.dataDir) != nil {
+		return errors.New("配置目录路径无效，未添加本地配置")
+	}
+	if err := os.MkdirAll(a.dataDir, 0o700); err != nil {
+		return errors.New("无法准备配置目录，未添加本地配置")
+	}
+	if err := a.commitLocalProfileFiles(changes); err != nil {
+		return errors.New("添加本地配置事务未完成；已尝试恢复原数据，未完成的事务会保留本地恢复日志")
+	}
+	a.mu.Lock()
+	if a.config != nil {
+		a.config.ConfigName = name
+	}
+	a.mu.Unlock()
+	a.profileRevision.Add(1)
 	if a.logger != nil {
 		a.logger.Info("本地配置已添加并选中", "name", name)
 	}
@@ -502,8 +573,8 @@ func (a *Application) addSubscriptionWithPolicy(ctx context.Context, name, rawUR
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := a.commitBackupFiles(changes); err != nil {
-		return errors.New("添加订阅提交未完成；已尝试回退原配置，未完成事务会保留恢复快照")
+	if err := a.commitProfileFiles(changes); err != nil {
+		return errors.New("添加订阅提交未完成；已尝试回退原配置，未完成事务会保留本地恢复日志")
 	}
 	a.mu.Lock()
 	if a.config != nil {
@@ -536,20 +607,32 @@ func (a *Application) switchProfile(id string) error {
 		return fmt.Errorf("配置未切换，原配置保持不变: %w", err)
 	}
 	store.ActiveID = id
-	if err := a.saveProfileStore(store); err != nil {
+	encoded, err := encodeProfileStore(store)
+	if err != nil {
 		return err
 	}
-	if err := atomicWrite(filepath.Join(a.dataDir, "source.yaml"), content, 0o600); err != nil {
+	profileName := store.Profiles[index].Name
+	settings, err := a.settingsWithProfileName(profileName)
+	if err != nil {
 		return err
 	}
-	if err := a.markProfilePending(id); err != nil {
+	changes := []backupFileChange{
+		{Path: "profiles.json", Content: encoded},
+		{Path: "source.yaml", Content: content},
+		{Path: "pending-profile", Content: []byte(id)},
+		{Path: "@launcher.json", Content: settings},
+	}
+	if err := a.commitProfileFiles(changes); err != nil {
 		return err
 	}
-	if err := a.setConfigName(store.Profiles[index].Name); err != nil {
-		return err
+	a.mu.Lock()
+	if a.config != nil {
+		a.config.ConfigName = profileName
 	}
+	a.mu.Unlock()
+	a.profileRevision.Add(1)
 	if a.logger != nil {
-		a.logger.Info("已切换配置", "name", store.Profiles[index].Name)
+		a.logger.Info("已切换配置", "name", profileName)
 	}
 	return nil
 }
@@ -581,27 +664,45 @@ func (a *Application) editActiveProfile(id, content string) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(path+".bak", old, 0o600); err != nil {
-		return err
-	}
-	if err := atomicWrite(path, data, 0o600); err != nil {
-		return err
-	}
 	profile := store.Profiles[index]
 	profile.UpdatedAt = time.Now().Format(time.RFC3339)
 	profile.Size = int64(len(data))
 	profile.DownloadCache = nil // Local YAML changes invalidate committed validators.
 	store.Profiles[index] = profile
-	if err := a.saveProfileStore(store); err != nil {
-		return err
+	encoded, err := encodeProfileStore(store)
+	if err != nil {
+		return errors.New("无法准备配置列表，未保存 YAML")
 	}
-	if err := atomicWrite(filepath.Join(a.dataDir, "source.yaml"), data, 0o600); err != nil {
-		return err
+	settings, err := a.settingsWithProfileName(profile.Name)
+	if err != nil {
+		return errors.New("无法准备本机配置名称，未保存 YAML")
 	}
-	if err := a.markProfilePending(store.ActiveID); err != nil {
-		return err
+	a.mu.Lock()
+	running := a.core != nil
+	a.mu.Unlock()
+	prefix := filepath.ToSlash(filepath.Join("profiles", store.ActiveID+".yaml"))
+	changes := []backupFileChange{
+		{Path: prefix + ".bak", Content: old},
+		{Path: prefix, Content: data},
+		{Path: "source.yaml", Content: data},
+		{Path: "@launcher.json", Content: settings},
+		{Path: "profiles.json", Content: encoded},
 	}
-	return a.setConfigName(profile.Name)
+	if running {
+		changes = append(changes, backupFileChange{Path: "pending-profile", Content: []byte(store.ActiveID)})
+	} else {
+		changes = append(changes, backupFileChange{Path: "pending-profile", Remove: true})
+	}
+	if err := a.commitProfileFiles(changes); err != nil {
+		return errors.New("配置保存事务未完成；已尝试恢复原数据，未完成的事务会保留本地恢复日志供下次启动恢复")
+	}
+	a.mu.Lock()
+	if a.config != nil {
+		a.config.ConfigName = profile.Name
+	}
+	a.mu.Unlock()
+	a.profileRevision.Add(1)
+	return nil
 }
 
 func (a *Application) renameProfile(id, name string) error {
@@ -618,14 +719,31 @@ func (a *Application) renameProfile(id, name string) error {
 		return errors.New("配置不存在")
 	}
 	store.Profiles[index].Name = name
-	if err := a.saveProfileStore(store); err != nil {
+	encoded, err := encodeProfileStore(store)
+	if err != nil {
+		return err
+	}
+	changes := []backupFileChange{
+		{Path: "profiles.json", Content: encoded},
+	}
+	if store.ActiveID == id {
+		settings, err := a.settingsWithProfileName(name)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, backupFileChange{Path: "@launcher.json", Content: settings})
+	}
+	if err := a.commitProfileFiles(changes); err != nil {
 		return err
 	}
 	if store.ActiveID == id {
-		if err := a.setConfigName(name); err != nil {
-			return err
+		a.mu.Lock()
+		if a.config != nil {
+			a.config.ConfigName = name
 		}
+		a.mu.Unlock()
 	}
+	a.profileRevision.Add(1)
 	return nil
 }
 
@@ -642,11 +760,25 @@ func (a *Application) deleteProfile(id string) error {
 		return errors.New("不能删除当前配置，请先切换到其他配置")
 	}
 	store.Profiles = append(store.Profiles[:index], store.Profiles[index+1:]...)
-	if err := a.saveProfileStore(store); err != nil {
-		return err
+	encoded, err := encodeProfileStore(store)
+	if err != nil {
+		return errors.New("无法准备配置列表，未删除配置")
 	}
-	// Keep content and backup after metadata removal for an inexpensive recovery path.
-	return os.Rename(a.profileContentPath(id), a.profileContentPath(id)+".deleted")
+	path := filepath.ToSlash(filepath.Join("profiles", id+".yaml"))
+	// A portable restore may bring back an ID whose earlier deletion is
+	// still archived. Give every deletion its own name; the transaction
+	// still checks for conflicts and performs a kernel no-replace move.
+	var archiveToken [profileArchiveTokenBytes]byte
+	if _, err := rand.Read(archiveToken[:]); err != nil {
+		return errors.New("无法分配归档名称，未删除配置")
+	}
+	archive := path + ".deleted-" + hex.EncodeToString(archiveToken[:])
+	changes := []backupFileChange{{Path: path, MoveTo: archive}, {Path: "profiles.json", Content: encoded}}
+	if err := a.commitProfileFiles(changes); err != nil {
+		return errors.New("删除配置事务未完成；原配置已恢复或保留本地恢复日志")
+	}
+	a.profileRevision.Add(1)
+	return nil
 }
 
 func (a *Application) markProfilePending(id string) error {
@@ -714,7 +846,7 @@ func (a *Application) reconnectAfterProfileChange(id string) error {
 		return nil
 	}
 	a.mu.Lock()
-	running, preserve := a.core != nil && !a.shuttingDown, a.runtime
+	running, preserve := a.core != nil && a.core.tun == nil && !a.shuttingDown, a.runtime
 	a.mu.Unlock()
 	if !running {
 		return nil

@@ -3,8 +3,6 @@
 package main
 
 import (
-	"debug/buildinfo"
-	"debug/pe"
 	"encoding/json"
 	"fmt"
 	"golang.org/x/sys/windows"
@@ -22,55 +20,6 @@ import (
 	"time"
 	"unsafe"
 )
-
-func coreRequireIsolatedTarget(t *testing.T) {
-	t.Helper()
-	if os.Getenv("MIHOMOLITE_TEST_CONSOLE") != "1" {
-		t.Skip("opt-in isolated Windows integration only")
-	}
-	if !strings.HasPrefix(instanceNamespace, "P0P1-") || strings.ContainsAny(instanceNamespace, "\\/ ") {
-		t.Fatal("unsafe/empty test namespace")
-	}
-	if autoRunKey != isolatedRegistryBase()+"\\Run" {
-		t.Fatal("test autostart key is not isolated")
-	}
-	exe := os.Getenv("MIHOMOLITE_TEST_LAUNCHER")
-	info, err := buildinfo.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	isolated, namespace := false, false
-	for _, s := range info.Settings {
-		if s.Key == "-tags" {
-			for _, tag := range strings.FieldsFunc(s.Value, func(r rune) bool { return r == ',' || r == ' ' }) {
-				isolated = isolated || tag == "isolatedtest"
-			}
-		}
-		if s.Key == "-ldflags" {
-			for _, f := range strings.Fields(s.Value) {
-				namespace = namespace || f == "main.instanceNamespace="+instanceNamespace
-			}
-		}
-	}
-	if !isolated || !namespace {
-		t.Fatal("target is not the matching explicitly isolated build")
-	}
-	binary, err := pe.Open(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer binary.Close()
-	var subsystem uint16
-	switch h := binary.OptionalHeader.(type) {
-	case *pe.OptionalHeader64:
-		subsystem = h.Subsystem
-	case *pe.OptionalHeader32:
-		subsystem = h.Subsystem
-	}
-	if subsystem != 2 {
-		t.Fatal("target is not a GUI-subsystem build")
-	}
-}
 
 func coreSeedPrivateProxy(t *testing.T) proxySnapshot {
 	t.Helper()
@@ -101,7 +50,7 @@ func coreSeedPrivateProxy(t *testing.T) proxySnapshot {
 	return before
 }
 
-func coreInstallFixture(t *testing.T, f *consoleTestLauncher) {
+func coreInstallFixture(t *testing.T, f *launcherTestFixture) {
 	t.Helper()
 	path := os.Getenv("MIHOMOLITE_TEST_CORE")
 	if path == "" {
@@ -125,13 +74,13 @@ func coreInstallFixture(t *testing.T, f *consoleTestLauncher) {
 			t.Fatal(err)
 		}
 	}
-	consoleEventually(t, 3*time.Second, "fixture ready", func() bool { return f.state().CanConnect })
+	trayTestEventually(t, 3*time.Second, "fixture ready", func() bool { return f.state().CanConnect })
 }
 
-func coreConnected(t *testing.T, f *consoleTestLauncher, oldPID int) State {
+func coreConnected(t *testing.T, f *launcherTestFixture, oldPID int) State {
 	t.Helper()
 	var s State
-	consoleEventually(t, 20*time.Second, "real core connected", func() bool {
+	trayTestEventually(t, 20*time.Second, "real core connected", func() bool {
 		s = f.state()
 		return s.Running && s.ProxyEnabled && !s.Busy && (oldPID == 0 || s.PID != oldPID) || s.LastError != "" && !s.Busy
 	})
@@ -202,61 +151,51 @@ func coreProxyTraffic(t *testing.T, s State) func() {
 }
 
 func TestIsolatedCoreTrayLifecycle(t *testing.T) {
-	coreRequireIsolatedTarget(t)
+	p0p1RequireIsolatedLauncher(t)
 	before := coreSeedPrivateProxy(t)
-	f := startConsoleTestLauncher(t, false)
+	f := startIsolatedTestLauncher(t, false)
 	coreInstallFixture(t, f)
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandConnect))
+	p0p1Command(t, f, trayCommandConnect)
 	s := coreConnected(t, f, 0)
-	p0p1AssertMenu(t, f, s.AutoStart, s.CloseToTray)
+	p0p1AssertMenu(t, f)
 	traffic := coreProxyTraffic(t, s)
 	traffic()
-	hwnd := f.window(t)
-	helper := consoleChildren(f.cmd.Process.Pid, f.exe)[0]
-	for _, pid := range consoleProbe(t, helper, false) {
-		if int(pid) == f.cmd.Process.Pid || int(pid) == s.PID {
-			t.Fatal("launcher/core attached to disposable console")
-		}
-	}
-	consolePost(t, hwnd, 0x112, 0xf060)
-	consoleEventually(t, 5*time.Second, "console closed", func() bool { return !processExists(helper) })
-	time.Sleep(16 * time.Second)
-	if now := f.state(); !now.Running || now.PID != s.PID || !now.ProxyEnabled || consoleTrayFor(f.cmd.Process.Pid) == 0 {
-		t.Fatalf("X changed core/tray: %+v", now)
+	f.request(t, http.MethodGet, "/", "")
+	f.client.CloseIdleConnections()
+	f.assertNoConsoleHelper(t)
+	if now := f.state(); !now.Running || now.PID != s.PID || !now.ProxyEnabled || trayTestWindowFor(f.cmd.Process.Pid) == 0 {
+		t.Fatalf("management client disconnect altered core or tray: %+v", now)
 	}
 	traffic()
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandShow))
-	f.window(t)
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandRestart))
+	p0p1Command(t, f, trayCommandRestart)
 	restarted := coreConnected(t, f, s.PID)
 	if processExists(s.PID) {
 		t.Fatal("old core survived restart")
 	}
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandConnect))
-	consoleEventually(t, 12*time.Second, "tray disconnect", func() bool { st := f.state(); return !st.Running && !st.Busy })
+	p0p1Command(t, f, trayCommandDisconnect)
+	trayTestEventually(t, 12*time.Second, "tray disconnect", func() bool { st := f.state(); return st.Version == AppVersion && !st.Running && !st.Busy })
 	coreAssertRestored(t, before)
-	st := f.state()
-	p0p1AssertMenu(t, f, st.AutoStart, st.CloseToTray)
+	p0p1AssertMenu(t, f)
 	if processExists(restarted.PID) {
 		t.Fatal("core survived disconnect")
 	}
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandConnect))
+	p0p1Command(t, f, trayCommandConnect)
 	final := coreConnected(t, f, 0)
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 	if processExists(final.PID) {
 		t.Fatal("core survived tray Quit")
 	}
 	coreAssertRestored(t, before)
-	t.Logf("real core/mixed traffic, X survival for 16s, tray Show/Connect/Restart/Disconnect/Quit and private HKCU restoration passed; elevated=%v", windows.GetCurrentProcessToken().IsElevated())
+	t.Logf("real core/mixed traffic, independent management client, tray Connect/Restart/Disconnect/Quit and private HKCU restoration passed; elevated=%v", windows.GetCurrentProcessToken().IsElevated())
 }
 
 func TestP0P1ConnectOpensOnlyOnDemand(t *testing.T) {
-	f, output := p0p1StartBrowserFixture(t, true)
+	f, output := p0p1StartBrowserFixture(t, true, false)
 	coreInstallFixture(t, f)
 	f.request(t, http.MethodPost, "/api/connect", "{}")
 	state := coreConnected(t, f, 0)
-	p0p1AssertMenu(t, f, state.AutoStart, state.CloseToTray)
+	p0p1AssertMenu(t, f)
 	time.Sleep(1200 * time.Millisecond)
 	calls, err := p0p1BrowserCalls(output)
 	if err != nil || len(calls) != 0 {
@@ -264,7 +203,7 @@ func TestP0P1ConnectOpensOnlyOnDemand(t *testing.T) {
 	}
 
 	p0p1Command(t, f, trayCommandLauncher) // Launcher page.
-	consoleEventually(t, 5*time.Second, "manual launcher browser invocation", func() bool {
+	trayTestEventually(t, 5*time.Second, "manual launcher browser invocation", func() bool {
 		calls, err = p0p1BrowserCalls(output)
 		return err == nil && len(calls) == 1
 	})
@@ -273,7 +212,7 @@ func TestP0P1ConnectOpensOnlyOnDemand(t *testing.T) {
 	}
 
 	p0p1Command(t, f, trayCommandPanel) // Zashboard panel.
-	consoleEventually(t, 5*time.Second, "manual panel browser invocation", func() bool {
+	trayTestEventually(t, 5*time.Second, "manual panel browser invocation", func() bool {
 		calls, err = p0p1BrowserCalls(output)
 		return err == nil && len(calls) == 2
 	})
@@ -286,7 +225,7 @@ func TestP0P1ConnectOpensOnlyOnDemand(t *testing.T) {
 }
 
 func TestZashboardCoreRestartRecoversManagedSession(t *testing.T) {
-	f, _ := p0p1StartBrowserFixture(t, true)
+	f, _ := p0p1StartBrowserFixture(t, true, false)
 	coreInstallFixture(t, f)
 	f.request(t, http.MethodPost, "/api/connect", "{}")
 	before := coreConnected(t, f, 0)
@@ -337,7 +276,7 @@ func TestZashboardCoreRestartRecoversManagedSession(t *testing.T) {
 	if version.StatusCode != http.StatusOK {
 		t.Fatalf("recovered core API status=%d", version.StatusCode)
 	}
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 	current, err := readProxySnapshot()
 	if err != nil || current != beforeProxy {
@@ -347,9 +286,9 @@ func TestZashboardCoreRestartRecoversManagedSession(t *testing.T) {
 }
 
 func TestIsolatedSubscriptionUpdateRestartsAndUnlocksProfiles(t *testing.T) {
-	coreRequireIsolatedTarget(t)
+	p0p1RequireIsolatedLauncher(t)
 	originalProxy := coreSeedPrivateProxy(t)
-	f := startConsoleTestLauncher(t, true)
+	f := startIsolatedTestLauncher(t, true)
 	f.client.Timeout = 35 * time.Second
 	coreInstallFixture(t, f)
 	const initial = "mode: rule\nlog-level: info\nproxies: [{name: local, type: direct}]\nrules: ['MATCH,DIRECT']\ndns: {enable: false}\n"
@@ -429,40 +368,41 @@ func TestIsolatedSubscriptionUpdateRestartsAndUnlocksProfiles(t *testing.T) {
 			t.Fatalf("profile operations after %s did not persist", op.path)
 		}
 	}
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 	coreAssertRestored(t, originalProxy)
 }
 
-func TestIsolatedCoreCtrlCAndCloseExit(t *testing.T) {
-	for _, mode := range []string{"CtrlC", "close-exit"} {
-		t.Run(mode, func(t *testing.T) {
-			coreRequireIsolatedTarget(t)
-			before := coreSeedPrivateProxy(t)
-			f := startConsoleTestLauncher(t, false)
-			coreInstallFixture(t, f)
-			f.window(t)
-			f.request(t, http.MethodPost, "/api/connect", "{}")
-			s := coreConnected(t, f, 0)
-			if mode == "CtrlC" {
-				consoleProbe(t, consoleChildren(f.cmd.Process.Pid, f.exe)[0], true)
-			} else {
-				f.request(t, http.MethodPut, "/api/settings", "{\"closeToTray\":false}")
-				consolePost(t, consoleWindowFor(f.cmd.Process.Pid), 0x112, 0xf060)
-			}
-			f.waitExit(t)
-			if processExists(s.PID) {
-				t.Fatal("core survived graceful console exit")
-			}
-			coreAssertRestored(t, before)
-		})
+func TestIsolatedCoreEndSessionCleanup(t *testing.T) {
+	p0p1RequireIsolatedLauncher(t)
+	before := coreSeedPrivateProxy(t)
+	f := startIsolatedTestLauncher(t, true)
+	coreInstallFixture(t, f)
+	f.request(t, http.MethodPost, "/api/connect", "{}")
+	s := coreConnected(t, f, 0)
+	hwnd := p0p1TrayWindow(t, f)
+	// Send only to the fixture's owned tray HWND; does not log Windows off.
+	if result, err := p0p1Send(hwnd, 0x0011); err != nil || result != 1 { // WM_QUERYENDSESSION.
+		t.Fatalf("query end session: result %d: %v", result, err)
 	}
+	if _, err := p0p1Send(hwnd, 0x0016); err != nil { // Canceled WM_ENDSESSION.
+		t.Fatal(err)
+	}
+	if now := f.state(); !now.Running || now.PID != s.PID {
+		t.Fatal("canceled session end stopped an active connection")
+	}
+	p0p1PostOwned(t, f, hwnd, 0x0016, 1, 0)
+	f.waitExit(t)
+	if processExists(s.PID) {
+		t.Fatal("isolated core survived session-end cleanup")
+	}
+	coreAssertRestored(t, before)
 }
 
 func TestIsolatedConnectionDiagnosticsAndRepair(t *testing.T) {
-	coreRequireIsolatedTarget(t)
+	p0p1RequireIsolatedLauncher(t)
 	original := coreSeedPrivateProxy(t)
-	f := startConsoleTestLauncher(t, true)
+	f := startIsolatedTestLauncher(t, true)
 	coreInstallFixture(t, f)
 	report := func() connectionDiagnostics {
 		t.Helper()
@@ -509,26 +449,26 @@ func TestIsolatedConnectionDiagnosticsAndRepair(t *testing.T) {
 		t.Fatalf("missing repair action: %+v", d)
 	}
 	f.request(t, http.MethodPost, "/api/repair-proxy", "{}")
-	consoleEventually(t, 5*time.Second, "proxy repaired in place", func() bool { return report().Proxy.Status == "ok" })
+	trayTestEventually(t, 5*time.Second, "proxy repaired in place", func() bool { return report().Proxy.Status == "ok" })
 	if s := f.state(); s.PID != connected.PID || s.ConnectionError != "" {
 		t.Fatalf("unexpected recovery state: %+v", s)
 	}
 	f.request(t, http.MethodPost, "/api/disconnect", "{}")
-	consoleEventually(t, 10*time.Second, "disconnected", func() bool { s := f.state(); return !s.Running && !s.Busy })
+	trayTestEventually(t, 10*time.Second, "disconnected", func() bool { s := f.state(); return !s.Running && !s.Busy })
 	coreAssertRestored(t, original)
 	if err := os.WriteFile(filepath.Join(f.dir, "data", "source.yaml"), []byte("proxies:\n  - name: invalid\n    type: invalid-test-type\nrules:\n  - MATCH,DIRECT\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	f.request(t, http.MethodPost, "/api/connect", "{}")
-	consoleEventually(t, 5*time.Second, "connection failure reason", func() bool { return !f.state().Busy && strings.Contains(report().Reason, "invalid-test-type") })
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	trayTestEventually(t, 5*time.Second, "connection failure reason", func() bool { return !f.state().Busy && strings.Contains(report().Reason, "invalid-test-type") })
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 }
 
 func TestIsolatedCoreUnexpectedExitRestoresProxy(t *testing.T) {
-	coreRequireIsolatedTarget(t)
+	p0p1RequireIsolatedLauncher(t)
 	before := coreSeedPrivateProxy(t)
-	f := startConsoleTestLauncher(t, true)
+	f := startIsolatedTestLauncher(t, true)
 	coreInstallFixture(t, f)
 	f.request(t, http.MethodPost, "/api/connect", "{}")
 	s := coreConnected(t, f, 0)
@@ -542,12 +482,12 @@ func TestIsolatedCoreUnexpectedExitRestoresProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consoleEventually(t, 10*time.Second, "unexpected exit cleanup", func() bool {
+	trayTestEventually(t, 10*time.Second, "unexpected exit cleanup", func() bool {
 		st := f.state()
 		return !st.Running && !st.Busy && strings.Contains(st.LastError, "意外退出")
 	})
 	coreAssertRestored(t, before)
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 }
 
@@ -556,16 +496,16 @@ func TestIsolatedVisualProbe(t *testing.T) {
 	if marker == "" {
 		t.Skip("external UI probe fixture only")
 	}
-	coreRequireIsolatedTarget(t)
+	p0p1RequireIsolatedLauncher(t)
 	coreSeedPrivateProxy(t)
-	f := startConsoleTestLauncher(t, true)
+	f := startIsolatedTestLauncher(t, true)
 	coreInstallFixture(t, f)
-	info := map[string]any{"pid": f.cmd.Process.Pid, "url": f.url, "dir": f.dir, "trayHWND": consoleTrayFor(f.cmd.Process.Pid), "namespace": instanceNamespace, "proxyRegistryPath": isolatedProxyRegistryPath()}
+	info := map[string]any{"pid": f.cmd.Process.Pid, "url": f.url, "dir": f.dir, "trayHWND": trayTestWindowFor(f.cmd.Process.Pid), "namespace": instanceNamespace, "proxyRegistryPath": isolatedProxyRegistryPath()}
 	data, _ := json.Marshal(info)
 	if err := os.WriteFile(marker, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	consoleEventually(t, 15*time.Minute, "external UI probe completion", func() bool { return fileExists(marker + ".done") })
-	consolePost(t, consoleTrayFor(f.cmd.Process.Pid), 0x111, uintptr(trayCommandQuit))
+	trayTestEventually(t, 15*time.Minute, "external UI probe completion", func() bool { return fileExists(marker + ".done") })
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
 }

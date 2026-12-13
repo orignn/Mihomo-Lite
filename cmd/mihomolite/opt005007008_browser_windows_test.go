@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,12 +18,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 const opt005007008BrowserGate = "MIHOMOLITE_TEST_OPT005007008_BROWSER"
+const opt039ReferenceSHA256 = "5db2a7e1f559b96b5e8ff2cbe4179541b05818d56f7fafda513af9baad49c5dd"
 
 type optBrowserTransport struct{ calls atomic.Uint32 }
 
@@ -36,12 +39,31 @@ func (tr *optBrowserTransport) RoundTrip(*http.Request) (*http.Response, error) 
 // files; check/download responses and progress are SIMULATED, never a real
 // update. No startup worker, connect, registry, proxy, install or rollback runs.
 func TestOPT005007008Browser(t *testing.T) {
-	if os.Getenv(opt005007008BrowserGate) != "1" {
+	sessionOnly := os.Getenv("MIHOMOLITE_TEST_SESSION_LOG_BROWSER") == "1"
+	focused := os.Getenv("MIHOMOLITE_TEST_FOCUSED_ACCEPTANCE") == "1" || sessionOnly
+	if os.Getenv(opt005007008BrowserGate) != "1" && !focused {
 		t.Skip("requires explicit isolated OPT-005/007/008 Edge gate")
 	}
 	t.Setenv(draftBrowserGate, "1")
 	root := draftTestWorkspace(t)
-	base := filepath.Join(root, ".cache", "tests", "opt005007008", "browser")
+	// Exact approved preview bytes: read-only, local and nonce-authenticated.
+	referencePath := filepath.Join(root, "tests", "fixtures", "home-preview-opt039.html")
+	referenceHTML, err := os.ReadFile(referencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	referenceHash := sha256.Sum256(referenceHTML)
+	if hex.EncodeToString(referenceHash[:]) != opt039ReferenceSHA256 {
+		t.Fatalf("approved visual reference SHA-256 changed: %x", referenceHash)
+	}
+	t.Logf("approved homepage reference SHA-256: %x", referenceHash)
+	base := filepath.Join(root, ".cache", "tests", "ui-mica", "browser")
+	if focused {
+		base = filepath.Join(root, ".cache", "tests", "opt025-027", "edge-acceptance")
+	}
+	if sessionOnly {
+		base = filepath.Join(root, ".cache", "tests", "opt-043", "edge-acceptance")
+	}
 	if err := checkBackupPath(base); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +77,7 @@ func TestOPT005007008Browser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("isolated OPT-005/007/008 Edge evidence: %s", runDir)
+	t.Logf("isolated OPT-005/007/008/025/026/027 Edge evidence: %s", runDir)
 	uiHash := sha256.Sum256([]byte(indexHTML))
 	t.Logf("embedded UI SHA-256: %x; shape-only validator; component network responses simulated; no installs", uiHash)
 	tmp := filepath.Join(runDir, "tmp")
@@ -85,7 +107,29 @@ func TestOPT005007008Browser(t *testing.T) {
 	app := seedDraftBrowserApplication(t, runDir, fixture)
 	app.config.Listen = address
 	app.config.Ports.Web = PortOption{Mode: "fixed", Port: server.Listener.Addr().(*net.TCPAddr).Port}
+	if err := app.saveSettingsValue(*app.config); err != nil {
+		t.Fatal(err)
+	}
 	app.runtime.Secret = fixture.Token
+	app.logs = newSessionLogSet(app.logsDir)
+	logWriter, launcherSession, err := app.logs.launcherWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.logs.stop(launcherSession) })
+	if err := writeLogHeader(logWriter, "Launcher", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	app.logger = slog.New(multiHandler{handlers: []slog.Handler{app.logStore, newPrettyFileHandler(logWriter, nil)}})
+	var logFixtureMu sync.Mutex
+	coreSession, err := app.logs.start("mihomo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.logs.stop(coreSession) })
+	if _, err := coreSession.current.Write([]byte("synthetic core fixture\n")); err != nil {
+		t.Fatal(err)
+	}
 	installDraftBrowserValidator(t, app.baseDir)
 	// Launcher and panel identity are derived from these exclusively synthetic
 	// files, not the daily launcher, its CURRENT/release manifest, or its panel.
@@ -111,9 +155,12 @@ func TestOPT005007008Browser(t *testing.T) {
 	manager.guard = func(string) error { return nil }
 	app.componentUpdates = manager
 	var mocks, installs, forbidden, formRequests, policySaves atomic.Uint32
-	var settingsFailure atomic.Bool
+	var settingsFailure, importFailure atomic.Bool
+	logFailure := map[string]*atomic.Bool{"launcher": {}, "core": {}}
+	profileFailures := map[string]*atomic.Bool{"edit": {}, "delete": {}, "switch": {}}
 	immutable := map[string][32]byte{}
 	for _, path := range []string{
+		referencePath,
 		app.profileContentPath(fixture.Profiles[0].ID), app.profileContentPath(fixture.Profiles[1].ID),
 		filepath.Join(app.dataDir, "source.yaml"), filepath.Join(app.baseDir, "runtime", coreExecutable),
 		filepath.Join(app.baseDir, "MihomoLite.exe"), filepath.Join(app.dataDir, "ui", "index.html"),
@@ -132,6 +179,18 @@ func TestOPT005007008Browser(t *testing.T) {
 			return
 		}
 		switch r.Method + " " + r.URL.Path {
+		case "GET /__opt_fixture_home_reference":
+			if r.URL.RawQuery != "" {
+				forbidden.Add(1)
+				writeJSON(w, 403, errorResponse{Error: "reference fixture accepts no query"})
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+			_, _ = w.Write(referenceHTML)
+			return
 		case "GET /__opt_fixture_metrics":
 			_, runtimeErr := os.Stat(filepath.Join(app.dataDir, "runtime.yaml"))
 			sourceUnchanged := true
@@ -147,8 +206,8 @@ func TestOPT005007008Browser(t *testing.T) {
 			// Preserve the older two-local-profile compact-home fixture. Seed only
 			// after that acceptance; this edits synthetic metadata, never downloads.
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
-			var input map[string]json.RawMessage
-			if err != nil || json.Unmarshal(body, &input) != nil || input == nil || len(input) != 0 || r.URL.RawQuery != "" {
+			var input json.RawMessage
+			if err != nil || json.Unmarshal(body, &input) != nil || string(input) != "{}" || r.URL.RawQuery != "" {
 				forbidden.Add(1)
 				writeJSON(w, 403, errorResponse{Error: "metadata seed accepts only an empty object"})
 				return
@@ -174,6 +233,62 @@ func TestOPT005007008Browser(t *testing.T) {
 			settingsFailure.Store(true)
 			writeJSON(w, 200, map[string]bool{"simulatedFailure": true})
 			return
+		case "POST /__opt_fixture_log_session":
+			logFixtureMu.Lock()
+			defer logFixtureMu.Unlock()
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+			var input struct { Action string `json:"action"` }
+			if err != nil || json.Unmarshal(body, &input) != nil || (input.Action != "stop" && input.Action != "start") {
+				forbidden.Add(1)
+				writeJSON(w, 403, errorResponse{Error: "invalid synthetic log lifecycle"})
+				return
+			}
+			app.logs.stop(coreSession)
+			if input.Action == "start" {
+				coreSession, err = app.logs.start("mihomo")
+				if err != nil { writeJSON(w, 500, errorResponse{Error: "cannot start isolated log session"}); return }
+			}
+			writeJSON(w, 200, map[string]string{"file": filepath.Base(coreSession.path)})
+			return
+		case "POST /__opt_fixture_log":
+			logFixtureMu.Lock()
+			defer logFixtureMu.Unlock()
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+			var input struct {
+				Kind    string `json:"kind"`
+				Message string `json:"message"`
+				Fail    *bool  `json:"fail"`
+			}
+			if err != nil || json.Unmarshal(body, &input) != nil || logFailure[input.Kind] == nil || (input.Message != "" && input.Fail != nil) || (input.Message == "" && input.Fail == nil) || len(input.Message) > 256 {
+				forbidden.Add(1)
+				writeJSON(w, 403, errorResponse{Error: "invalid synthetic log fixture"})
+				return
+			}
+			if input.Fail != nil {
+				logFailure[input.Kind].Store(*input.Fail)
+				writeJSON(w, 200, map[string]any{"kind": input.Kind, "simulatedFailure": *input.Fail})
+				return
+			}
+			// A private memory-backed launcher entry is created through the real
+			// logger; core text lives only in this isolated directory. Neither
+			// the daily logs nor a real core process is touched.
+			if input.Kind == "launcher" {
+				app.logger.Info(input.Message)
+			} else if _, err := coreSession.current.Write([]byte(input.Message + "\n")); err != nil {
+				writeJSON(w, 500, errorResponse{Error: "cannot write isolated core log"})
+				return
+			}
+			writeJSON(w, 200, map[string]string{"kind": input.Kind, "message": input.Message})
+			return
+		case "GET /api/logs", "GET /api/core-logs":
+			kind := "launcher"
+			if r.URL.Path == "/api/core-logs" {
+				kind = "core"
+			}
+			if logFailure[kind].Load() {
+				writeJSON(w, 503, errorResponse{Error: "Synthetic " + kind + " log read failure"})
+				return
+			}
 		case "GET /api/settings":
 			// Never call the real GET handler: it syncs Windows auto-start registry.
 			writeJSON(w, 200, app.RuntimeSettings())
@@ -191,28 +306,79 @@ func TestOPT005007008Browser(t *testing.T) {
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
+		case "POST /__opt_fixture_profile_failure_once":
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+			var input struct {
+				Action string `json:"action"`
+			}
+			if err != nil || json.Unmarshal(body, &input) != nil || !map[string]bool{"import": true, "edit": true, "delete": true, "switch": true}[input.Action] {
+				forbidden.Add(1)
+				writeJSON(w, 403, errorResponse{Error: "invalid synthetic profile failure action"})
+				return
+			}
+			if input.Action == "import" {
+				importFailure.Store(true)
+			} else {
+				profileFailures[input.Action].Store(true)
+			}
+			writeJSON(w, 200, map[string]any{"simulatedFailure": true, "action": input.Action})
+			return
 		case "POST /api/overrides/form":
 			// The real conversion route is pure: no profile writes or runtime/core.
 			formRequests.Add(1)
-		case "POST /api/profiles":
-			// Only policy-only saves for the synthetic subscription reach the real
-			// POST handler. All imports, URL edits, updates and switches stay blocked.
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		case "POST /api/import":
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 			var input struct {
-				Action string                    `json:"action"`
-				ID     string                    `json:"id"`
-				Name   string                    `json:"name"`
-				Mode   string                    `json:"mode"`
-				Policy *subscriptionUpdatePolicy `json:"policy"`
+				Content string `json:"content"`
 			}
 			decoder := json.NewDecoder(bytes.NewReader(body))
 			decoder.DisallowUnknownFields()
-			if err != nil || decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || r.URL.RawQuery != "" || input.Action != "update-policy" || input.ID != fixture.Profiles[0].ID || input.Name != "" || input.Mode != "" || input.Policy == nil {
+			if err != nil || decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || r.URL.RawQuery != "" || input.Content == "" {
 				forbidden.Add(1)
-				writeJSON(w, 403, errorResponse{Error: "fixture allows only synthetic subscription policy saves; downloads/imports forbidden"})
+				writeJSON(w, 403, errorResponse{Error: "fixture allows only nonempty synthetic local YAML import"})
 				return
 			}
-			policySaves.Add(1)
+			if importFailure.Swap(false) {
+				writeJSON(w, 503, errorResponse{Error: "Synthetic profile import failure; saved data must remain"})
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		case "POST /api/profiles":
+			// Only local synthetic edits/deletes/switches and the existing
+			// synthetic subscription policy save are enabled. No network operation.
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+			var input struct {
+				Action  string                    `json:"action"`
+				ID      string                    `json:"id"`
+				Name    string                    `json:"name"`
+				Mode    string                    `json:"mode"`
+				Content string                    `json:"content"`
+				Policy  *subscriptionUpdatePolicy `json:"policy"`
+			}
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			decoder.DisallowUnknownFields()
+			decodeErr := decoder.Decode(&input)
+			allowed := (input.Action == "edit" && input.ID != "" && input.Content != "" || (input.Action == "delete" || input.Action == "switch") && input.ID != "") && input.Name == "" && input.Mode == "" && input.Policy == nil
+			if input.Action != "edit" && input.Content != "" {
+				allowed = false
+			}
+			if input.Action == "update-policy" {
+				allowed = input.ID == fixture.Profiles[0].ID && input.Name == "" && input.Mode == "" && input.Content == "" && input.Policy != nil
+			} else if input.Name != "" || input.Policy != nil {
+				allowed = false
+			}
+			if err != nil || decodeErr != nil || decoder.Decode(new(any)) != io.EOF || r.URL.RawQuery != "" || !allowed {
+				forbidden.Add(1)
+				t.Logf("fixture rejected synthetic profile action=%q readErr=%v decodeErr=%v", input.Action, err, decodeErr)
+				writeJSON(w, 403, errorResponse{Error: "fixture allows only synthetic local edit/delete/switch or policy save"})
+				return
+			}
+			if input.Action == "update-policy" {
+				policySaves.Add(1)
+			} else if profileFailures[input.Action].Swap(false) {
+				writeJSON(w, 503, errorResponse{Error: "Synthetic profile " + input.Action + " failure; saved data must remain"})
+				return
+			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		case "POST /api/components":
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
@@ -271,7 +437,7 @@ func TestOPT005007008Browser(t *testing.T) {
 			}
 			writeJSON(w, 200, map[string]any{"simulatedNetworkResponse": true, "installed": false})
 			return
-		case "GET /", "GET /favicon.ico", "GET /api/state", "GET /api/profiles", "GET /api/config", "GET /api/rules", "GET /api/events", "GET /api/logs", "GET /api/core-logs", "GET /api/overrides", "POST /api/overrides", "POST /api/config/preview", "GET /api/components":
+		case "GET /", "GET /favicon.ico", "GET /api/state", "GET /api/profiles", "GET /api/config", "GET /api/rules", "GET /api/events", "GET /api/overrides", "POST /api/overrides", "POST /api/config/preview", "GET /api/components":
 			// Candidate save/preview use only local synthetic profiles and -t validator.
 		default:
 			forbidden.Add(1)
@@ -313,6 +479,6 @@ func TestOPT005007008Browser(t *testing.T) {
 	})
 	runDraftBrowserNode(t, node, filepath.Join(root, "tests", "browser-opt005007008-smoke.cjs"), browserDir, fixture)
 	if _, err := LoadSettings(filepath.Join(app.baseDir, "launcher.json")); err != nil {
-		t.Fatal("isolated policy settings cannot be reloaded")
+		t.Fatalf("isolated policy settings cannot be reloaded: %v", err)
 	}
 }

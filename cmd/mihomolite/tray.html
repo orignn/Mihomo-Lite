@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN" data-tray-mode="preview">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mihomo Lite · 托盘卡片</title>
+<script src="/tray.js" defer></script>
+<style>
+/* The shared Clear Mica / Midnight Aurora palette, sized for the tray. */
+:root {
+  color-scheme: light;
+  --bg: #f4f7fa;
+  --surface: #ffffff;
+  --text: #1d2734;
+  --muted: #596778;
+  --line: #dbe2ea;
+  --inset: #f4f6f9;
+  --control: #eef2f6;
+  --hover: #e5ebf2;
+  --accent: #0b6da6;
+  --onAccent: #ffffff;
+  --tint: #e8f4fd;
+  --green: #136847;
+  --greenbg: #e5f5ed;
+  --amber: #855100;
+  --amberbg: #fff1d9;
+  --red: #bf3547;
+  --redbg: #fff0f1;
+  --dangerHover: #ffe4e8;
+  --warningHover: #ffe6bb;
+  --scrollThumb: #788a9d;
+  --brandGradient: linear-gradient(135deg, #047857 0%, #0369a1 55%, #1d4ed8 100%);
+  --trayGlass: rgba(255, 255, 255, .92);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0c1016;
+  --surface: #141923;
+  --text: #eef2f8;
+  --muted: #9aa7b8;
+  --line: rgba(255, 255, 255, .09);
+  --inset: #1a212e;
+  --control: #1b2230;
+  --hover: #242d3f;
+  --accent: #38bdf8;
+  --onAccent: #06212e;
+  --tint: rgba(56, 189, 248, .14);
+  --green: #6ee7b7;
+  --greenbg: rgba(16, 185, 129, .16);
+  --amber: #ffd08a;
+  --amberbg: rgba(245, 158, 11, .16);
+  --red: #ff9aa8;
+  --redbg: rgba(244, 63, 94, .16);
+  --dangerHover: rgba(244, 63, 94, .25);
+  --warningHover: rgba(245, 158, 11, .25);
+  --scrollThumb: #606f82;
+  --brandGradient: linear-gradient(135deg, #34d399 0%, #38bdf8 100%);
+  --trayGlass: rgba(20, 25, 35, .92);
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html {
+  background: var(--surface);
+  color: var(--text);
+  font: 13px/1.45 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollThumb) transparent;
+  scroll-padding-block: 8px;
+}
+body { margin: 0; }
+p, h1 { margin: 0; }
+#trayCard {
+  width: 300px;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+html[data-tray-mode="preview"] { background: var(--bg); }
+html[data-tray-mode="preview"] body { padding-block: 16px; }
+/* The host sets this attribute only after successfully enabling its backdrop. */
+html[data-tray-mode="desktop"][data-backdrop="acrylic"] { background: transparent; }
+html[data-tray-mode="desktop"][data-backdrop="acrylic"] #trayCard { background: var(--trayGlass); }
+@media (forced-colors: active), (prefers-reduced-transparency: reduce) {
+  html[data-tray-mode="desktop"][data-backdrop="acrylic"],
+  html[data-tray-mode="desktop"][data-backdrop="acrylic"] #trayCard { background: var(--surface); }
+}
+.head, .brand, .pill { display: flex; align-items: center; gap: 8px; }
+.head { justify-content: space-between; }
+.brand, .brand-info { min-width: 0; }
+.logo { width: 28px; height: 28px; flex: none; }
+.brand-name { font-size: 14px; font-weight: 650; line-height: 1.2; }
+.brand-name, .profile { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-ver, .port { font: 11px/1.4 ui-monospace, Consolas, "Microsoft YaHei", monospace; color: var(--muted); }
+.pill {
+  flex: none;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--control);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.pill[data-tone="ok"] { color: var(--green); background: var(--greenbg); }
+.pill[data-tone="warn"] { color: var(--amber); background: var(--amberbg); }
+.meta { display: grid; gap: 3px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 11px; background: var(--inset); }
+.profile { min-width: 0; font-size: 12px; font-weight: 650; }
+.port, .hint, .foot { overflow-wrap: anywhere; }
+.hint, .foot { color: var(--muted); font-size: 11px; }
+.hint:empty { display: none; }
+.hint.notice { padding: 6px 8px; border-radius: 8px; color: var(--amber); background: var(--amberbg); }
+.hint.preview { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+.foot { text-align: center; }
+.primary-row, .confirm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--control);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button[data-tone="brand"] { background: var(--brandGradient); color: var(--onAccent); border-color: transparent; }
+button[data-tone="brand"]:hover:not(:disabled) { background: var(--brandGradient); filter: brightness(1.06); }
+button[data-tone="warning"] { background: var(--amberbg); color: var(--amber); }
+button[data-tone="warning"]:hover:not(:disabled) { background: var(--warningHover); }
+button[data-tone="danger"] { background: var(--redbg); color: var(--red); }
+button[data-tone="danger"]:hover:not(:disabled) { background: var(--dangerHover); }
+.mode-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.mode-label { color: var(--muted); font-size: 12px; }
+.segmented { display: flex; max-width: 100%; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--control); }
+.segment, .switch-control { position: relative; }
+.segment input, .switch-control input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.segment span {
+  display: block;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+}
+.segment:hover input:not(:disabled) + span { background: var(--hover); }
+.segment input:checked + span, .segment:hover input:checked + span { background: var(--surface); border-color: var(--line); color: var(--accent); font-weight: 650; }
+.segment input:disabled, .switch-control input:disabled { cursor: not-allowed; }
+.divider { height: 1px; margin: 0; border: 0; background: var(--line); }
+.menu { display: flex; flex-direction: column; gap: 2px; }
+.menu-item, summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 32px;
+  gap: 7px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  text-align: start;
+  font-weight: 550;
+}
+.menu-item:hover:not(:disabled), summary:hover { background: var(--tint); color: var(--accent); }
+.menu-item.quit { color: var(--red); }
+.menu-item.quit:hover:not(:disabled) { background: var(--redbg); color: var(--red); }
+.icon, .chevron { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.chevron { margin-inline-start: auto; }
+summary { cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+details[open] .chevron { transform: rotate(180deg); }
+.switches { display: grid; gap: 1px; padding: 3px 7px 5px 25px; }
+.switch-row { display: flex; justify-content: space-between; align-items: center; min-height: 28px; gap: 6px; font-size: 12px; cursor: pointer; }
+.switch-row:has(input:disabled) { cursor: default; }
+.switch-control { flex: none; width: 32px; height: 18px; }
+.switch-track { display: block; height: 100%; border: 1px solid var(--scrollThumb); border-radius: 999px; background: var(--control); }
+.switch-track::before { content: ""; display: block; width: 10px; height: 10px; margin: 3px; border-radius: 50%; background: var(--muted); }
+.switch-control input:checked + .switch-track { background: var(--accent); border-color: var(--accent); }
+.switch-control input:checked + .switch-track::before { transform: translateX(14px); background: var(--onAccent); }
+.switch-control input:disabled + .switch-track { opacity: .62; }
+button:focus-visible, summary:focus-visible, .segment input:focus-visible + span, .switch-control input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.reconnect { margin-block: 4px 0; min-height: 29px; font-size: 12px; }
+.quit-confirm { padding: 8px; margin: 2px 0; display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--inset); color: var(--text); }
+.quit-confirm p { font-size: 12px; }
+@media (forced-colors: active) {
+  :root, :root[data-theme="dark"] { --surface: Canvas; --line: ButtonText; --accent: Highlight; }
+  button, .pill, summary, .segment span, .switch-track { border-color: ButtonText; }
+  button:disabled { color: GrayText; opacity: 1; }
+  .pill .dot, .divider { forced-color-adjust: none; background: CanvasText; }
+  .segment input:checked + span, .segment:hover input:checked + span { border-color: Highlight; color: Highlight; }
+  .switch-track { forced-color-adjust: none; background: Canvas; border-color: ButtonText; }
+  .switch-track::before { background: ButtonText; }
+  .switch-control input:checked + .switch-track { background: Highlight; border-color: Highlight; }
+  .switch-control input:checked + .switch-track::before { background: HighlightText; }
+}
+</style>
+</head>
+<body>
+<main id="trayCard" aria-labelledby="brandName">
+  <header class="head">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+        <defs><linearGradient id="trayLogoGradient" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#5cf2c2"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>
+        <rect width="64" height="64" rx="16" fill="#0f2336"/>
+        <path d="M16 44V20l16 16 16-16v24" fill="none" stroke="url(#trayLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="16" cy="44" r="4.5" fill="#0f2336" stroke="#5cf2c2" stroke-width="3"/>
+        <circle cx="32" cy="36" r="4.5" fill="#0f2336" stroke="#a5f3fc" stroke-width="3"/>
+        <circle cx="48" cy="44" r="4.5" fill="#0f2336" stroke="#38bdf8" stroke-width="3"/>
+      </svg>
+      <div class="brand-info">
+        <h1 class="brand-name" id="brandName">Mihomo Lite</h1>
+        <p class="brand-ver" id="ver">版本待确认</p>
+      </div>
+    </div>
+    <div class="pill" id="pill" data-state="loading" role="status"><span class="dot" aria-hidden="true"></span><span id="pillText">读取中…</span></div>
+  </header>
+
+  <section class="meta" aria-label="当前连接信息">
+    <p class="profile"><span id="profileLabel">配置：</span><bdi id="profileName">正在读取…</bdi></p>
+    <p class="port" id="portInfo">仅监听本机</p>
+  </section>
+  <p class="hint notice" id="stateHint"></p>
+
+  <div class="primary-row">
+    <button type="button" data-tone="brand" id="openPanel" disabled>打开节点面板 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 5h6v6m0-6-9 9m8-1v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+    <button type="button" id="toggleBtn" disabled>连接</button>
+  </div>
+
+  <div class="mode-row">
+    <span class="mode-label" id="modeLabel">连接模式</span>
+    <div class="segmented" role="radiogroup" aria-labelledby="modeLabel">
+      <label class="segment"><input type="radio" name="connection-mode" id="modeSystem" value="system" autocomplete="off" disabled><span>系统代理</span></label>
+      <label class="segment"><input type="radio" name="connection-mode" id="modeTun" value="tun" autocomplete="off" disabled><span>TUN 模式</span></label>
+    </div>
+  </div>
+
+  <hr class="divider">
+  <div class="menu">
+    <button type="button" class="menu-item" id="openLauncher" disabled>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      <span>打开启动器页面</span>
+    </button>
+    <details id="settingsGroup">
+      <summary id="settingsSummary">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-5 1v4"/></svg>
+        <span>运行与托盘设置</span>
+        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="switches">
+        <label class="switch-row"><span>开机自启</span><span class="switch-control"><input type="checkbox" role="switch" id="autoStart" autocomplete="off" disabled><span class="switch-track" aria-hidden="true"></span></span></label>
+        <label class="switch-row"><span>启动时不打开管理页</span><span class="switch-control"><input type="checkbox" role="switch" id="silentStart" autocomplete="off" disabled><span class="switch-track" aria-hidden="true"></span></span></label>
+        <button type="button" class="reconnect" id="reconnectBtn" hidden disabled>重新连接系统代理</button>
+      </div>
+    </details>
+    <hr class="divider">
+    <button type="button" class="menu-item quit" id="quitApp" aria-expanded="false" aria-controls="quitConfirm" disabled>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/></svg>
+      <span>退出程序</span>
+    </button>
+    <section class="quit-confirm" id="quitConfirm" aria-label="确认退出程序" hidden>
+      <p id="quitPrompt">退出将停止连接，并清理本程序的代理会话。确定退出？</p>
+      <div class="confirm-actions">
+        <button type="button" id="cancelQuit" disabled>取消</button>
+        <button type="button" data-tone="danger" id="confirmQuit" aria-describedby="quitPrompt" disabled>确认退出</button>
+      </div>
+    </section>
+  </div>
+
+  <p class="hint notice" id="actionStatus" role="status"></p>
+  <p class="hint preview" id="previewNotice">只读预览 · 请从系统托盘打开卡片以操作。</p>
+  <footer class="foot" id="footText">仅监听本机</footer>
+</main>
+</body>
+</html>

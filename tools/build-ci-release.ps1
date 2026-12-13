@@ -5,7 +5,9 @@ param(
     [string]$Tag = '',
     [string]$SourceCommit = '',
     [string]$NodePath = '',
+    [switch]$Build,
     [switch]$Refresh,
+    [string]$ResourceCacheRoot = '',
     [switch]$PassThru
 )
 $ErrorActionPreference = 'Stop'
@@ -23,6 +25,31 @@ function Assert-CIPath([string]$Root, [string]$Relative, [switch]$AllowMissing) 
     }
     if (-not $AllowMissing -and -not (Test-Path -LiteralPath $full -PathType Leaf)) { throw 'Required CI release file is missing.' }
     return $full
+}
+function Assert-CISourceTree([string]$Root, [string]$Git, [string]$Commit, [switch]$ResourcesPrepared) {
+    $actual = (@(& $Git -C $Root rev-parse HEAD) -join '').Trim()
+    if ($LASTEXITCODE -ne 0 -or $actual -cne $Commit) { throw 'CI source commit does not match the selected revision.' }
+    # Ignore neither quiet index flags nor Git-ignored inputs (Go does not use .gitignore).
+    # --directory keeps large cache trees collapsed; do not use --exclude-standard.
+    $tracked = @(& $Git -C $Root --no-optional-locks -c core.fsmonitor=false -c core.quotePath=false ls-files --stage -v -- .)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to enumerate tracked CI source files.' }
+    foreach ($entry in $tracked) {
+        if ($entry -cmatch '^[a-zS] ') { throw 'CI source must not use assume-unchanged or skip-worktree index entries.' }
+        if ($entry -cnotmatch '^H (?:100644|100755) [0-9a-f]{40} 0\t([^\x00-\x1f]+)$') { throw 'CI source must consist of regular tracked files.' }
+        [void](Assert-CIPath $Root $Matches[1])
+    }
+    & $Git -C $Root --no-optional-locks -c core.fsmonitor=false diff --quiet --no-ext-diff --no-textconv --ignore-submodules=none $Commit --
+    if ($LASTEXITCODE -ne 0) { throw 'Tracked source changes are not a release identity.' }
+    [void](Assert-CIPath $Root '.cache' -AllowMissing)
+    $extra = @(& $Git -C $Root --no-optional-locks ls-files --others --directory -- .)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to enumerate untracked CI source files.' }
+    foreach ($entry in $extra) {
+        if ($entry.StartsWith('.cache/', [StringComparison]::Ordinal)) { continue }
+        # Resource helpers verify these package payloads separately, and they are outside
+        # the launcher package, root module files and vendor tree used by the Go build.
+        if ($ResourcesPrepared -and $entry -cmatch '^(?:(?:data|runtime|LICENSES)/|THIRD_PARTY_NOTICES\.md$)') { continue }
+        throw 'Untracked or ignored files outside the permitted CI cache and prepared resource paths are not a release identity.'
+    }
 }
 function Read-CIJson([string]$Path) {
     $text = [IO.File]::ReadAllText($Path)
@@ -56,7 +83,7 @@ if (-not $Tag) { $Tag = 'v' + $version }
 if ($Tag -cne ('v' + $version)) { throw 'Release tag must exactly match the source version; do not relabel another version.' }
 if ($SourceCommit -and $SourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'SourceCommit must be a full lowercase commit identity.' }
 # Never turn a developer's day-to-day installation into a CI release workspace.
-foreach ($relative in @('data','runtime','logs','launcher.json','CURRENT.json','MihomoLite.exe','LICENSES','THIRD_PARTY_NOTICES.md','release')) {
+foreach ($relative in @('app','data','runtime','logs','launcher.json','CURRENT.json','MihomoLite.exe','tun-update','LICENSES','THIRD_PARTY_NOTICES.md','release')) {
     $candidate = Assert-CIPath $root $relative -AllowMissing
     if (Test-Path -LiteralPath $candidate) { throw ('CI requires a clean checkout, not an existing installation: ' + $relative) }
 }
@@ -66,13 +93,25 @@ $top = (@(& $git.Source -C $root rev-parse --show-toplevel) -join '').Trim()
 if ($LASTEXITCODE -ne 0 -or -not [string]::Equals([IO.Path]::GetFullPath($top).TrimEnd([char[]]@('/','\')), $root, [StringComparison]::OrdinalIgnoreCase)) { throw 'CI must build its own tracked checkout, not a parent repository.' }
 $commit = (@(& $git.Source -C $root rev-parse HEAD) -join '').Trim()
 if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '\A[0-9a-f]{40}\z' -or ($SourceCommit -and $SourceCommit -cne $commit)) { throw 'CI source commit does not match the selected revision.' }
-& $git.Source -C $root diff --quiet HEAD --
-if ($LASTEXITCODE -ne 0) { throw 'Tracked source changes are not a release identity.' }
-$plan = [ordered]@{ version=$version; tag=$Tag; sourceCommit=$commit; refreshRequested=[bool]$Refresh; dedicatedWorkspaceRequired=$true; existingInstallationNeverUpdated=$true }
-if (-not $Refresh) {
+Assert-CISourceTree $root $git.Source $commit
+$plan = [ordered]@{ version=$version; tag=$Tag; sourceCommit=$commit; refreshRequested=[bool]$Refresh; buildRequested=[bool]($Build -or $Refresh); dedicatedWorkspaceRequired=$true; existingInstallationNeverUpdated=$true }
+if (-not ($Build -or $Refresh)) {
     Write-Host ('Verified clean release workspace and immutable source identity for ' + $Tag + ' (offline preflight only).')
     if ($PassThru) { [pscustomobject]$plan } else { $plan | ConvertTo-Json }
     return
+}
+# Keep preflight side-effect free. -Build reuses a verified public snapshot;
+# -Refresh remains the explicit first-preparation/forced-network mode.
+. (Assert-CIPath $root 'tools/release-resource-cache.ps1')
+if (-not $ResourceCacheRoot) {
+    $ResourceCacheRoot = Join-Path (Split-Path -Parent $PSScriptRoot) '.cache/downloads/release-resource-cache'
+}
+$resourceKey = Get-ReleaseResourceKey -WorkspaceRoot $root
+$resources = $null
+if (-not $Refresh) {
+    $resources = Restore-ReleaseResources -WorkspaceRoot $root -CacheRoot $ResourceCacheRoot -Key $resourceKey
+    if (-not $resources) { throw 'No matching verified release resource cache. Run once with -Refresh to prepare it, then use -Build with the same ResourceCacheRoot.' }
+    Write-Host 'Reusing verified public Geo, components and license evidence (no resource downloads).'
 }
 $go = Get-Command go -CommandType Application -ErrorAction Stop | Select-Object -First 1
 $previous = Get-Location
@@ -96,15 +135,31 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Pinned Go module preparation failed.' }
     & $go.Source mod verify
     if ($LASTEXITCODE -ne 0) { throw 'Pinned Go module cache verification failed.' }
-    $geo = & (Assert-CIPath $root 'tools/prepare-geodata.ps1') -WorkspaceRoot $root -Refresh
-    if (-not $geo -or -not $geo.root) { throw 'Official double-DAT preparation did not produce a verified batch.' }
-    $components = & (Assert-CIPath $root 'tools/prepare-release-components.ps1') -WorkspaceRoot $root -GeoDataRoot $geo.root -Refresh -PassThru
-    if (-not $components -or -not $components.manifest) { throw 'Official components were not prepared.' }
-    $notices = & (Assert-CIPath $root 'tools/prepare-release-notices.ps1') -WorkspaceRoot $root -ComponentManifest $components.manifest -Refresh -PassThru
+    if ($Refresh) {
+        Write-Host 'Explicit refresh: preparing a new official resource and license batch.'
+        $geo = & (Assert-CIPath $root 'tools/prepare-geodata.ps1') -WorkspaceRoot $root -Refresh
+        if (-not $geo -or -not $geo.root) { throw 'Official double-DAT preparation did not produce a verified batch.' }
+        $components = & (Assert-CIPath $root 'tools/prepare-release-components.ps1') -WorkspaceRoot $root -GeoDataRoot $geo.root -Refresh -PassThru
+        if (-not $components -or -not $components.manifest) { throw 'Official components were not prepared.' }
+        $notices = & (Assert-CIPath $root 'tools/prepare-release-notices.ps1') -WorkspaceRoot $root -ComponentManifest $components.manifest -Refresh -PassThru
+    } else {
+        $geo = & (Assert-CIPath $root 'tools/prepare-geodata.ps1') -WorkspaceRoot $root -GeoDataRoot $resources.geo.root
+        if (-not $geo -or -not $geo.root) { throw 'Cached double-DAT validation did not produce a verified batch.' }
+        $components = $resources.components
+        $notices = & (Assert-CIPath $root 'tools/prepare-release-notices.ps1') -WorkspaceRoot $root -ComponentManifest $components.manifest -NoticesManifest $resources.notices.manifest -PassThru
+    }
     if (-not $notices -or -not $notices.manifest) { throw 'Release license materials did not produce a manifest.' }
     $noticeFile = Assert-CIPath $root $notices.manifest
     $noticeIdentity = Read-CIJson $noticeFile
     if ($noticeIdentity.status -cne 'verified-ready' -or $noticeIdentity.redistributionReady -cne $true) { throw 'Third-party release materials are not ready; no complete package may be published.' }
+    # Preparation can create verified payloads, never new source inputs. Recheck before compiling.
+    Assert-CISourceTree $root $git.Source $commit -ResourcesPrepared
+    if ($Refresh) {
+        # Commit the immutable resource snapshot before compiling, so a later build
+        # failure does not force another download/research pass in a clean checkout.
+        $null = Save-ReleaseResources -WorkspaceRoot $root -CacheRoot $ResourceCacheRoot -Key $resourceKey -GeoDataRoot $geo.root -ComponentManifest $components.manifest -NoticeManifest $notices.manifest
+        Write-Host 'Verified public release resources saved for subsequent -Build runs.'
+    }
     $buildArguments = @{Publish=$true;GeoDataRoot=$geo.root;NoticeManifest=$notices.manifest}
     if ($NodePath) { $buildArguments.NodePath=$NodePath }
     $built = & (Assert-CIPath $root 'tools/build-release.ps1') @buildArguments
@@ -132,7 +187,7 @@ try {
     if (-not @($noticeIdentity.sourceArchives).Count) { throw 'Corresponding upstream source archives must accompany the release.' }
     $goSummary = $current.tests.summary.go
     $nodePass = ($current.tests.summary.node | Measure-Object -Property passed -Sum).Sum
-    $lines = @(('# Mihomo Lite ' + $Tag), '', 'Windows x64 complete portable package. Verify SHA-256 before extraction.', '', ('Source commit: ' + $commit), ('Launcher SHA-256: ' + $current.binary.sha256), '', ('Default Go tests: ' + $goSummary.topLevelPassed + ' top-level PASS, ' + $goSummary.subtestsPassed + ' subtests PASS, ' + $goSummary.topLevelSkipped + ' top-level SKIP.'), ('Frontend tests: ' + $nodePass + ' PASS.'), '', 'Skipped/native Windows, live system proxy, reboot and private-subscription scenarios are not claimed as accepted.', 'Third-party license notices are included in the ZIP; fixed upstream source archives are attached separately.', 'No user subscriptions, credentials, runtime snapshots, logs or caches are included.', '', 'Installation: extract the complete ZIP and run the launcher. Source-code archives are not installation packages.')
+    $lines = @(('# Mihomo Lite ' + $Tag), '', 'Windows x64 complete portable package. Verify SHA-256 before extraction.', '', ('Source commit: ' + $commit), ('Launcher SHA-256: ' + $current.binary.sha256), '', ('Default Go tests: ' + $goSummary.topLevelPassed + ' top-level PASS, ' + $goSummary.subtestsPassed + ' subtests PASS, ' + $goSummary.topLevelSkipped + ' top-level SKIP.'), ('Frontend tests: ' + $nodePass + ' PASS.'), '', 'Skipped/native Windows, live system proxy, reboot and private-subscription scenarios are not claimed as accepted.', 'This GitHub Actions ZIP does not contain the separately signed tun-update bundle or embed its public key; automatic TUN component preparation is unavailable in this package.', 'Third-party license notices are included in the ZIP; fixed upstream source archives are attached separately.', 'No user subscriptions, credentials, runtime snapshots, logs or caches are included.', '', 'Installation: extract the complete ZIP and run the launcher. Source-code archives are not installation packages.')
     $lines += @('', '## Component versions and upstream asset SHA-256', '', '| Component | Version | Upstream asset SHA-256 |', '| --- | --- | --- |')
     foreach ($component in @($components.components)) {
         if ($null -eq $component) { continue }

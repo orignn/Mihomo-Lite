@@ -1,0 +1,10 @@
+mode: rule
+proxies:
+  - name: smoke-placeholder
+    type: ss
+    server: 192.0.2.2
+    port: 443
+    cipher: aes-128-gcm
+    password: synthetic-test-only
+rules:
+  - MATCH,DIRECT

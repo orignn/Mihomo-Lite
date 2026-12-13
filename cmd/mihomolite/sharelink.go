@@ -92,6 +92,7 @@ func convertShareLinkSubscription(content []byte, scheme string) (result []byte,
 	}
 	var failures []string
 	failed := 0
+	nextSuffix := map[string]int{}
 	for i, link := range links {
 		proxy, parseErr := parseShareLink(link)
 		if parseErr != nil {
@@ -102,8 +103,20 @@ func convertShareLinkSubscription(content []byte, scheme string) (result []byte,
 			continue
 		}
 		base := proxy.Name
-		for n := 2; used[proxy.Name]; n++ {
-			proxy.Name = base + " (" + strconv.Itoa(n) + ")"
+		if used[proxy.Name] {
+			n := nextSuffix[base]
+			if n < 2 {
+				n = 2
+			}
+			for {
+				candidate := base + " (" + strconv.Itoa(n) + ")"
+				n++
+				if !used[candidate] {
+					proxy.Name = candidate
+					break
+				}
+			}
+			nextSuffix[base] = n
 		}
 		used[proxy.Name] = true
 		proxies = append(proxies, proxy)
@@ -141,11 +154,16 @@ func mergeShareLinkWithTemplate(base, template []byte) ([]byte, error) {
 		return base, nil
 	}
 	nodeNames := map[string]bool{}
+	sortedNodes := make([]string, 0, len(baseProxies.Content))
 	for _, item := range baseProxies.Content {
 		if name := mappingValue(item, "name"); name != nil {
-			nodeNames[name.Value] = true
+			if !nodeNames[name.Value] {
+				nodeNames[name.Value] = true
+				sortedNodes = append(sortedNodes, name.Value)
+			}
 		}
 	}
+	sort.Strings(sortedNodes)
 	var tmplDoc yaml.Node
 	if err := yaml.Unmarshal(template, &tmplDoc); err != nil {
 		return nil, fmt.Errorf("规则模板解析失败: %w", err)
@@ -192,7 +210,7 @@ func mergeShareLinkWithTemplate(base, template []byte) ([]byte, error) {
 				}
 			}
 			if len(keep) == 0 {
-				for name := range nodeNames {
+				for _, name := range sortedNodes {
 					keep = append(keep, yamlScalar(name))
 				}
 				keep = append(keep, yamlScalar("DIRECT"))

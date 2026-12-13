@@ -15,7 +15,8 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
     try { & $Action | Out-Null } catch { $caught = $_.Exception.Message }
     Assert-True ($null -ne $caught -and $caught -match $Pattern) ('Expected guard: ' + $Pattern)
 }
-$binaryPath = Join-Path $root 'MihomoLite.exe'
+. (Join-Path $root 'tools/workspace-layout.ps1')
+$binaryPath = Join-Path $root (Get-WorkspaceDailyLayout $root).binary
 $before = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash
 $setupPath = Join-Path $root 'setup.ps1'
 $parserInputs = @(

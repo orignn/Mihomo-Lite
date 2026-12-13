@@ -3,6 +3,8 @@
 /.cache/
 /archive/
 /release/
+/app/
+# Keep older and dedicated release workspaces private too.
 /runtime/
 /data/
 /logs/
@@ -30,6 +32,10 @@ __pycache__/
 !/docs/RELEASE.md
 !/docs/CHANGELOG.md
 !/docs/THIRD-PARTY.md
+!/docs/OPT-012-TUN-TRIAL.md
+!/docs/OPT-012-TUN-SETUP.md
+!/docs/OPT-012-TUN-COMPATIBILITY.md
+/docs/TUN-RELEASE-SIGNING.md
 
 # Generated release licensing materials (prepared only in clean release workspaces)
 /THIRD_PARTY_NOTICES.md

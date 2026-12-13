@@ -28,6 +28,7 @@ $logs = Join-Path $run 'helper-logs'
 New-Item -ItemType Directory -Path $fixtures, $logs | Out-Null
 
 . (Join-Path $workspace 'tools/build-metrics.ps1')
+. (Join-Path $workspace 'tools/workspace-layout.ps1')
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -181,18 +182,19 @@ function Add-FixtureCall([string]$Fixture, [string]$Name, [hashtable]$Flags = @{
     $call = [ordered]@{ scope = 'orchestration-fixtures-only'; name = $Name; flags = $Flags }
     [IO.File]::AppendAllText((Join-Path $Fixture 'calls.jsonl'), (($call | ConvertTo-Json -Compress) + [Environment]::NewLine), $encoding)
 }
-function New-PipelineFixture([string]$Name, [string]$Failure = '', [switch]$ChangeProtectedFile) {
+function New-PipelineFixture([string]$Name, [string]$Failure = '', [switch]$ChangeProtectedFile, [switch]$AppLayout) {
     $fixture = Join-Path $fixtures $Name
     New-Item -ItemType Directory -Path $fixture | Out-Null
-    foreach ($directory in @('tools', 'data', 'runtime', 'logs', 'release')) {
-        New-Item -ItemType Directory -Path (Join-Path $fixture $directory) | Out-Null
+    $prefix = if ($AppLayout) { 'app/' } else { '' }
+    foreach ($directory in @('tools', 'release', ($prefix+'data'), ($prefix+'runtime'), ($prefix+'logs'))) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $fixture $directory))
     }
     $settings = [ordered]@{ scope = $scopeLabel; failure = $Failure; changeProtectedFile = [bool]$ChangeProtectedFile }
     [IO.File]::WriteAllText((Join-Path $fixture 'fixture.json'), ($settings | ConvertTo-Json), $encoding)
-    foreach ($relative in @('data/test-only.txt', 'runtime/mihomo.exe', 'logs/test-only.log', 'launcher.json', 'MihomoLite.exe', 'CURRENT.json', 'release/current.json')) {
+    foreach ($relative in @(($prefix+'data/test-only.txt'), ($prefix+'runtime/mihomo.exe'), ($prefix+'logs/test-only.log'), ($prefix+'launcher.json'), ($prefix+'MihomoLite.exe'), 'CURRENT.json', 'release/current.json')) {
         [IO.File]::WriteAllText((Join-Path $fixture $relative), 'test-only fixture A', $encoding)
     }
-    foreach ($relative in @('tools/build-release.ps1', 'tools/build-metrics.ps1')) {
+    foreach ($relative in @('tools/build-release.ps1', 'tools/build-metrics.ps1', 'tools/workspace-layout.ps1')) {
         Copy-Item -LiteralPath (Join-Path $workspace $relative) -Destination (Join-Path $fixture $relative)
     }
     $buildStub = @'
@@ -231,7 +233,7 @@ function Resolve-ReleaseGeoData {
     $packageStub = @'
 # Test-only package stub. Scope orchestration-fixtures-only.
 [CmdletBinding()]
-param([string]$GeoDataRoot, [string]$NoticeManifest, [switch]$PassThru)
+param([string]$GeoDataRoot, [string]$NoticeManifest, [string]$TunBundleRoot, [switch]$PassThru)
 $fixture = Split-Path -Parent $PSScriptRoot
 $settings = Get-FixtureSettings $fixture
 Add-FixtureCall $fixture 'package' @{ geoDataRoot = $GeoDataRoot; noticeManifest = $NoticeManifest; passThru = [bool]$PassThru }
@@ -479,6 +481,101 @@ Invoke-TestCase 'Promotion guard refuses an existing exact-hash package before r
     } finally {
         $script:Workspace = $savedWorkspace
     }
+}
+
+function Invoke-PromotionFixture([string]$Name, [switch]$BlockRollback, [switch]$Succeed, [switch]$AppLayout, [switch]$PinPayload, [switch]$WrongPayload) {
+    $fixture = New-PipelineFixture $Name -AppLayout:$AppLayout
+    $savedWorkspace = $script:Workspace
+    $guard = $null
+    try {
+        $null = Get-FixtureSettings $fixture
+        $tokens = $null; $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $savedWorkspace 'build.ps1'), [ref]$tokens, [ref]$parseErrors)
+        $script:Workspace = $fixture
+        Assert-True ($parseErrors.Count -eq 0) 'Build script has parse errors.'
+        foreach ($definition in $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]}, $true)) {
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        $branches = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -ceq '$Promote'}, $true))
+        $promotion = @($branches | Where-Object { $_.Extent.Text -match 'Assert-PromotionPackageAvailable' })
+        Assert-True ($promotion.Count -eq 1) "Could not isolate the production promotion branch ($($branches.Count) candidate branches; $($promotion.Count) matches in $($ast.Extent.File))."
+        $branchBody = $promotion[0].Clauses[0].Item2.Extent.Text.Trim()
+        $promotionBlock = [scriptblock]::Create($branchBody.Substring(1, $branchBody.Length - 2))
+        $version = '0.0.0'; $outputRelative = '.cache/build/test-promotion'
+        $output = New-WorkspaceDirectory $outputRelative -Exclusive
+        $binaryPath = Join-Path $output 'MihomoLite.exe'
+        [IO.File]::WriteAllText($binaryPath, 'fixture candidate launcher', $encoding)
+        $dailyBinary = (Get-WorkspaceDailyLayout $fixture).binary
+        $rootBinary = Get-WorkspacePath $dailyBinary
+        $currentPath = Get-WorkspacePath 'CURRENT.json'
+        $oldBinary = Get-FileRecord $rootBinary $dailyBinary
+        [IO.File]::WriteAllText($currentPath, ('{"binary":{"path":"' + $dailyBinary + '","sha256":"' + $oldBinary.sha256 + '"},"release":"test-only"}'), $encoding)
+        $oldCurrent = Get-FileRecord $currentPath 'CURRENT.json'
+        $manifestPath = Join-Path $output 'build.json'
+        $manifest = [ordered]@{ version = $version; status = 'built'; promotion = $null; tests = @{status='passed'}; binary = (Get-FileRecord $binaryPath ($outputRelative + '/MihomoLite.exe')) }
+        Write-JsonAtomic $manifestPath $manifest
+        $metrics = New-BuildMetrics
+        function Get-CimInstance {
+            [CmdletBinding()]
+            param([string]$ClassName)
+            if ($BlockRollback -and ([IO.File]::ReadAllText($rootBinary) -ceq 'fixture candidate launcher')) {
+                [pscustomobject]@{Name='MihomoLite.exe'; ProcessId=-1; ExecutablePath=$rootBinary}
+            }
+        }
+        $ExpectedLauncherSha256 = if ($WrongPayload) { '0' * 64 } elseif ($PinPayload) { $manifest.binary.sha256.ToUpperInvariant() } else { '' }
+        if (-not ($Succeed -or $WrongPayload)) { $guard = [IO.File]::Open($currentPath, 'Open', 'Read', 'Read') }
+        $failure = $null
+        try { . $promotionBlock } catch { $failure = $_.Exception.Message }
+        if ($guard) { $guard.Dispose(); $guard = $null }
+        if ($WrongPayload) {
+            Assert-True ($failure -match 'Promotion refused: built launcher SHA-256 does not match') "Unexpected SHA-256 mismatch result: $failure"
+            Assert-True ((Get-FileRecord $rootBinary $dailyBinary).sha256 -ceq $oldBinary.sha256) 'Mismatch replaced the daily launcher.'
+            Assert-True ((Get-FileRecord $currentPath 'CURRENT.json').sha256 -ceq $oldCurrent.sha256) 'Mismatch replaced the adopted identity.'
+            Assert-True (-not (Test-Path -LiteralPath (Get-WorkspacePath 'archive/promotions/pending.json')) -and $null -eq $manifest.promotion) 'Mismatch entered the promotion transaction.'
+            return
+        }
+        if ($Succeed) {
+            Assert-True (-not $failure) "Normal promotion failed: $failure"
+            $current = [IO.File]::ReadAllText($currentPath) | ConvertFrom-Json
+            Assert-True ($current.binary.path -ceq $dailyBinary -and $current.binary.sha256 -ceq $manifest.binary.sha256 -and $null -eq $current.release) 'Success did not switch to the candidate as unpublished.'
+            Assert-True ((Get-FileRecord (Get-WorkspacePath $manifest.promotion.archive) 'MihomoLite.exe').sha256 -ceq $oldBinary.sha256) 'Original launcher was not archived with its stable basename.'
+            Assert-True ((Get-FileRecord $rootBinary 'MihomoLite.exe').sha256 -ceq $manifest.binary.sha256) 'Success installed a different launcher.'
+            return
+        }
+        Assert-True ($failure -match 'being used|access|sharing|used by another|rollback is pending') "Current replacement did not encounter the injected lock: $failure"
+        if ($BlockRollback) {
+            Assert-True ((Get-FileRecord $rootBinary 'MihomoLite.exe').sha256 -ceq $manifest.binary.sha256) 'Interrupted rollback fixture never reached the changed launcher state.'
+            Assert-True ($failure -match 'rollback is pending') "Failure did not report the pending rollback: $failure"
+            Assert-Throws { & (Join-Path $savedWorkspace 'tools/package.ps1') -WorkspaceRoot $fixture } 'Packaging refused: launcher promotion rollback is pending'
+            $BlockRollback = $false
+            Restore-PendingPromotion
+            Restore-PendingPromotion # recovery is idempotent
+        }
+        Assert-True ((Get-FileRecord $rootBinary 'MihomoLite.exe').sha256 -ceq $oldBinary.sha256) 'Current replacement failed but the old launcher was not restored.'
+        Assert-True ((Get-FileRecord $currentPath 'CURRENT.json').sha256 -ceq $oldCurrent.sha256) 'Rollback changed the original current manifest.'
+        Assert-True (([IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json).promotion.status -cne 'promoted') 'Failed promotion was marked as promoted.'
+    } finally {
+        if ($guard) { $guard.Dispose() }
+        $script:Workspace = $savedWorkspace
+    }
+}
+Invoke-TestCase 'Locked CURRENT.json rolls back the installed launcher and preserves both old hashes' {
+    Invoke-PromotionFixture 'promotion-locked-current'
+}
+Invoke-TestCase 'A blocked promotion rollback stays pending and recovers both old hashes on retry' {
+    Invoke-PromotionFixture 'promotion-rollback-retry' -BlockRollback
+}
+Invoke-TestCase 'Successful promotion installs a matching pair and remains unpublished' {
+    Invoke-PromotionFixture 'promotion-success' -Succeed
+}
+Invoke-TestCase 'Nested app promotion with a verified SHA-256 preserves the manifest path and archive' {
+    Invoke-PromotionFixture 'promotion-app-success' -Succeed -AppLayout -PinPayload
+}
+Invoke-TestCase 'A mismatched verified SHA-256 refuses nested app promotion before mutation' {
+    Invoke-PromotionFixture 'promotion-app-wrong-sha' -AppLayout -WrongPayload
+}
+Invoke-TestCase 'Nested app promotion failure also restores the old launcher' {
+    Invoke-PromotionFixture 'promotion-app-rollback' -AppLayout
 }
 
 $failed = @($cases | Where-Object { $_.status -ceq 'failed' }).Count

@@ -25,7 +25,7 @@ func httpTestApplication(t *testing.T) *Application {
 	logs := NewLogStore(10)
 	a := &Application{
 		baseDir: dir, dataDir: filepath.Join(dir, "data"), logsDir: filepath.Join(dir, "logs"),
-		config: &Settings{Listen: "127.0.0.1:17653", CloseToTray: true},
+		config: &Settings{Listen: "127.0.0.1:17653"},
 		logger: slog.New(logs), logStore: logs, events: NewEventHub(), proxy: httpTestProxy{},
 	}
 	a.events.current = a.State
@@ -34,6 +34,7 @@ func httpTestApplication(t *testing.T) *Application {
 
 func TestHTTPRejectsUntrustedMutations(t *testing.T) {
 	endpoints := []struct{ method, path string }{
+		{http.MethodPut, "/api/connection-mode"},
 		{http.MethodPost, "/api/connect"},
 		{http.MethodPost, "/api/disconnect"},
 		{http.MethodPost, "/api/reconnect"},
@@ -41,6 +42,8 @@ func TestHTTPRejectsUntrustedMutations(t *testing.T) {
 		{http.MethodPost, "/api/restore-proxy"},
 		{http.MethodPost, "/api/recovery/keep-current-proxy"},
 		{http.MethodPost, "/api/recovery/stop-leftover-core"},
+		{http.MethodPost, "/api/tun/recheck-cleanup"},
+		{http.MethodPost, "/api/tun/setup"},
 		{http.MethodPost, "/api/open-proxy-settings"},
 		{http.MethodPost, "/api/import"},
 		{http.MethodPost, "/api/profiles"},

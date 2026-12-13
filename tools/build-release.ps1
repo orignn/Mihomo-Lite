@@ -4,8 +4,10 @@ param(
     [switch]$Publish,
     [switch]$PackageOnly,
     [string]$NodePath,
+    [string]$TunReleasePublicKeyBase64,
     [string]$GeoDataRoot,
-    [string]$NoticeManifest
+    [string]$NoticeManifest,
+    [string]$TunBundleRoot
 )
 $ErrorActionPreference = 'Stop'
 $script:PipelineRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
@@ -23,7 +25,7 @@ function Get-PipelinePath {
     $path
 }
 function Assert-PipelineIdle {
-    $rootBinary = Get-PipelinePath 'MihomoLite.exe'
+    $rootBinary = Get-PipelinePath $script:PipelineDailyLayout.binary
     # Only a workspace that owns a daily launcher can overwrite one. An isolated
     # release checkout must not be blocked by unrelated running processes.
     $ownsDailyLauncher = Test-Path -LiteralPath $rootBinary -PathType Leaf
@@ -35,8 +37,11 @@ function Assert-PipelineIdle {
 function Get-PipelineProtectedState {
     param([switch]$IncludePublication)
     $records = @{}; $unreadable = @()
-    $targets = @('data','runtime','logs','launcher.json')
-    if ($IncludePublication) { $targets += @('MihomoLite.exe','CURRENT.json','release') }
+    $targets = @($script:PipelineDailyLayout.runtime)
+    if ($IncludePublication) {
+        $targets += @($script:PipelineDailyLayout.binary, 'CURRENT.json', 'release', $script:PipelineDailyLayout.bundle)
+        if ($script:PipelineDailyLayout.prefix) { $targets += 'app/release' }
+    }
     foreach ($relative in $targets) {
         $path = Get-PipelinePath $relative
         if (-not (Test-Path -LiteralPath $path)) { continue }
@@ -83,9 +88,11 @@ $run = Get-PipelinePath $runRelative
 if (Test-Path -LiteralPath $run) { throw 'Pipeline evidence directory already exists.' }
 New-Item -ItemType Directory -Path $run -Force | Out-Null
 $reportPath = Join-Path $run 'pipeline.json'
-$report = [ordered]@{schemaVersion=1;mode=$(if($Publish){'publish'}elseif($PackageOnly){'package'}else{'build'});status='running';timings=$metrics;geo=$null;build=$null;package=$null;verification=$null;protected=$null;error=$null}
+$report = [ordered]@{schemaVersion=1;mode=$(if($Publish){'publish'}elseif($PackageOnly){'package'}else{'build'});status='running';timings=$metrics;geo=$null;build=$null;localTunBundle=$null;package=$null;verification=$null;protected=$null;error=$null}
 try {
     $active = Start-BuildStage $metrics 'preflight'
+    . (Get-PipelinePath 'tools/workspace-layout.ps1')
+    $script:PipelineDailyLayout = Get-WorkspaceDailyLayout $script:PipelineRoot
     if ($Publish) { Assert-PipelineIdle }
     $protectPublication = -not ($Publish -or $PackageOnly)
     $before = Get-PipelineProtectedState -IncludePublication:$protectPublication
@@ -103,15 +110,23 @@ try {
         $arguments = @{PassThru=$true}
         if ($Publish) { $arguments.Promote = $true }
         if ($NodePath) { $arguments.NodePath = $NodePath }
+        if ($TunReleasePublicKeyBase64) { $arguments.TunReleasePublicKeyBase64 = $TunReleasePublicKeyBase64 }
         $result = & (Get-PipelinePath 'build.ps1') @arguments
         if (-not $result -or $result.tests.status -ne 'passed') { throw 'Build pipeline requires passing default regressions.' }
         if ($Publish -and -not $result.promoted) { throw 'Publish requires the controlled build promotion.' }
         $report.build = $result
         Stop-BuildStage $active; $active = $null
     }
+    if (($Publish -or $PackageOnly) -and $TunBundleRoot) {
+        $active = Start-BuildStage $metrics 'local-tun-bundle'
+        Assert-PipelineIdle
+        . (Get-PipelinePath 'tools/publish-tun-bundle.ps1')
+        $report.localTunBundle = Publish-PipelineTunBundle $TunBundleRoot
+        Stop-BuildStage $active; $active = $null
+    }
     if ($Publish -or $PackageOnly) {
         $active = Start-BuildStage $metrics 'package'
-        $report.package = & (Get-PipelinePath 'tools/package.ps1') -GeoDataRoot $geo.root -NoticeManifest $NoticeManifest -PassThru
+        $report.package = & (Get-PipelinePath 'tools/package.ps1') -GeoDataRoot $geo.root -NoticeManifest $NoticeManifest -TunBundleRoot $TunBundleRoot -PassThru
         if (-not $report.package) { throw 'Packaging did not return a result.' }
         Stop-BuildStage $active
         $active = Start-BuildStage $metrics 'verify-publication'

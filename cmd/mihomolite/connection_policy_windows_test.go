@@ -749,7 +749,7 @@ func TestConnectionPolicyStartupNeverOverridesEarlierManualStop(t *testing.T) {
 
 func TestConnectionPolicySettingsHTTPStrictAndLegacyPatchCompatibility(t *testing.T) {
 	a, _, _ := connectionPolicyTestApp(t)
-	invalid := []string{"null", "{\"connectionPolicy\":null}", "{\"connectionPolicy\":{},\"connectionPolicy\":{}}", "{\"connectionPolicy\":{\"maxRetires\":5}}", "{\"unexpected\":true}", "{} {}"}
+	invalid := []string{"null", "{\"connectionPolicy\":null}", "{\"connectionPolicy\":{},\"connectionPolicy\":{}}", "{\"connectionPolicy\":{\"maxRetires\":5}}", "{\"unexpected\":true}", `{"closeToTray":false}`, "{} {}"}
 	for _, text := range invalid {
 		req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(text))
 		req.Header.Set("X-Mihomo-Lite", "1")
@@ -759,12 +759,12 @@ func TestConnectionPolicySettingsHTTPStrictAndLegacyPatchCompatibility(t *testin
 			t.Fatalf("invalid settings %q status=%d", text, rec.Code)
 		}
 	}
-	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader("{\"autoStart\":false,\"closeToTray\":true,\"silentStart\":false,\"ports\":{}}"))
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"autoStart":false,"silentStart":false,"ports":{}}`))
 	req.Header.Set("X-Mihomo-Lite", "1")
 	// Decode only: never apply an AutoStart patch to the real registry.
 	patch, err := decodeRuntimeSettingsPatchStrict(req)
-	if err != nil || patch.AutoStart == nil || patch.CloseToTray == nil || patch.SilentStart == nil || patch.Ports == nil {
-		t.Fatalf("legacy patch not accepted: %+v %v", patch, err)
+	if err != nil || patch.AutoStart == nil || patch.SilentStart == nil || patch.Ports == nil {
+		t.Fatalf("supported patch not accepted: %+v %v", patch, err)
 	}
 }
 

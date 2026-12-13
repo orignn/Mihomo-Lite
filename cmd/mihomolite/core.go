@@ -18,11 +18,14 @@ const coreExecutable = "mihomo.exe"
 var localHTTPClient = &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
 
 type coreSession struct {
-	cmd      *exec.Cmd
-	identity recoveryProcessIdentity
-	pid      int
-	done     chan struct{}
-	exitErr  error // Written before done closes.
+	profile          profileIdentity // Guarded by Application.mu; captured from applied bytes.
+	configGeneration uint64          // Successful full panel /configs loads, including unknown sources.
+	cmd              *exec.Cmd
+	tun              *tunProcess
+	identity         recoveryProcessIdentity
+	pid              int
+	done             chan struct{}
+	exitErr          error // Written before done closes.
 	// Guarded by Application.mu; claim proxy cleanup exactly once per session.
 	proxyStarted bool
 	ready        bool
@@ -45,6 +48,14 @@ func (a *Application) startCoreForIntent(generation uint64) error {
 	a.coreControl.Lock()
 	defer a.coreControl.Unlock()
 	a.mu.Lock()
+	if a.tunRuleBootstrapCleanupPendingLocked() {
+		a.mu.Unlock()
+		return errTunRuleBootstrapPending
+	}
+	if a.tunCleanupUnconfirmed {
+		a.mu.Unlock()
+		return errTunCleanup
+	}
 	if a.shuttingDown || a.connectionPolicy.generation != generation || !a.connectionPolicy.wanted {
 		a.mu.Unlock()
 		return errConnectionCancelled
@@ -55,15 +66,26 @@ func (a *Application) startCoreForIntent(generation uint64) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	a.connectionPolicy.connectContext, a.connectionPolicy.connectCancel = ctx, cancel
+	tun := a.connectionMode == connectionModeTun
 	a.mu.Unlock()
-	err := a.startManagedCore()
+	var err error
+	if tun {
+		err = a.startTunCore(ctx)
+	} else {
+		err = a.startManagedCore()
+	}
 	cancel()
 	a.mu.Lock()
 	a.connectionPolicy.connectContext, a.connectionPolicy.connectCancel = nil, nil
 	if err != nil && a.connectionPolicy.generation == generation {
-		a.exhaustConnectionPolicyLocked("连接失败，请检查连接诊断后手动重试")
+		if tun {
+			a.connectionPolicy.wanted = false
+			a.publishConnectionPolicyLocked()
+		} else {
+			a.exhaustConnectionPolicyLocked("连接失败，请检查连接诊断后手动重试")
+		}
 	}
-	cancelled := a.connectionPolicy.generation != generation || !a.connectionPolicy.wanted || ctx.Err() != nil && parent.Err() != nil
+	cancelled := a.connectionPolicy.generation != generation || !tun && !a.connectionPolicy.wanted || parent.Err() != nil
 	a.mu.Unlock()
 	if cancelled {
 		return a.stopCore()
@@ -127,21 +149,22 @@ func (a *Application) startCore() (startErr error) {
 		return fmt.Errorf("准备面板密钥失败: %w", err)
 	}
 	a.logger.Info("正在读取已导入配置")
-	if err := a.syncCurrentSource(); err != nil {
-		return fmt.Errorf("读取配置库失败: %w", err)
-	}
-	_ = os.Remove(a.pendingProfilePath())
-	content, err := os.ReadFile(filepath.Join(a.dataDir, "source.yaml"))
+	profile, content, err := a.readSelectedProfileSource()
 	if os.IsNotExist(err) {
 		return errors.New("请先导入一份 YAML 配置")
 	}
 	if err != nil {
 		return fmt.Errorf("无法读取当前 YAML 配置: %w", err)
 	}
+	if profile.ID != "" {
+		if err := atomicWrite(filepath.Join(a.dataDir, "source.yaml"), content, 0o600); err != nil {
+			return fmt.Errorf("读取配置库失败: %w", err)
+		}
+	}
 	a.mu.Lock()
 	previousRuntime := a.runtime
 	a.mu.Unlock()
-	runtime, rendered, err := a.prepareConfigWithRules(content, previousRuntime, nil)
+	runtime, rendered, err := a.prepareProfileConfig(content, profile.ID, previousRuntime, nil, nil)
 	if err != nil {
 		return fmt.Errorf("准备运行配置失败: %w", err)
 	}
@@ -169,20 +192,30 @@ func (a *Application) startCore() (startErr error) {
 	}
 
 	a.logger.Info("准备启动内核")
-	logFile, err := os.OpenFile(filepath.Join(a.logsDir, "mihomo.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	logs := a.sessionLogs()
+	logSession, err := logs.start("mihomo")
 	if err != nil {
 		return fmt.Errorf("无法打开内核日志: %w", err)
 	}
-	logStart, err := logFile.Seek(0, io.SeekEnd)
-	if err != nil {
+	logFile := logSession.current
+	if err := writeLogHeader(logFile, "Core", time.Now()); err != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("无法定位内核日志: %w", err)
+		return fmt.Errorf("无法写入内核日志文件头: %w", err)
 	}
-	_, _ = fmt.Fprintf(logFile, "\n----- Mihomo Lite %s %s -----\n", AppVersion, time.Now().Format(time.RFC3339))
+	output := &coreLogWriter{w: logFile}
 	cmd := exec.Command(filepath.Join(a.baseDir, "runtime", coreExecutable), "-d", a.dataDir, "-f", runtimePath)
 	cmd.Dir = a.baseDir
 	cmd.SysProcAttr = hiddenProcessAttrs()
-	cmd.Stdout, cmd.Stderr = logFile, logFile
+	pipeOut := bestEffortCoreWriter{dst: output}
+	cmd.Stdout, cmd.Stderr = pipeOut, pipeOut
+	waitForCore := func() error {
+		waitErr := cmd.Wait()
+		if err := output.Flush(); err != nil {
+			a.logger.Warn("无法写入最后一条内核日志")
+		}
+		_ = logFile.Close()
+		return waitErr
+	}
 	if err := a.coreStartContext().Err(); err != nil {
 		_ = logFile.Close()
 		return errConnectionCancelled
@@ -195,31 +228,27 @@ func (a *Application) startCore() (startErr error) {
 	identity, identityErr := captureRecoveryProcess(cmd.Process.Pid)
 	if identityErr != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = logFile.Close()
+		_ = waitForCore()
 		return errors.Join(errConnectionPolicyPermanent, errors.New("无法核验内核进程身份，已取消连接"))
 	}
-	session := &coreSession{cmd: cmd, identity: identity, pid: cmd.Process.Pid, done: make(chan struct{})}
+	session := &coreSession{profile: profile, cmd: cmd, identity: identity, pid: cmd.Process.Pid, done: make(chan struct{})}
 	if p, ok := a.proxy.(recoverableSystemProxy); ok {
 		if err := p.TrackCore(session.identity); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			_ = logFile.Close()
+			_ = waitForCore()
 			return errors.Join(errConnectionPolicyPermanent, fmt.Errorf("无法保存内核恢复会话: %w", err))
 		}
 	}
 	if err := atomicWrite(filepath.Join(a.dataDir, "core.pid"), []byte(fmt.Sprint(session.pid)), 0o600); err != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = logFile.Close()
+		_ = waitForCore()
 		cleanupErr := a.forgetExitedCore(session.pid)
 		return errors.Join(errConnectionPolicyPermanent, fmt.Errorf("无法保存内核 PID: %w", err), cleanupErr)
 	}
 	panel, err := a.startPanelLifecycleProxy(runtime)
 	if err != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = logFile.Close()
+		_ = waitForCore()
 		cleanupErr := a.forgetExitedCore(session.pid)
 		return errors.Join(fmt.Errorf("无法在 %s 启动面板代理: %w", loopbackAddr(runtime.APIPort), err), cleanupErr)
 	}
@@ -231,21 +260,25 @@ func (a *Application) startCore() (startErr error) {
 	a.broadcastLocked()
 	a.mu.Unlock()
 	go func() {
-		waitErr := cmd.Wait()
-		_ = logFile.Close()
-		session.exitErr = startupExitError(waitErr, logFile.Name(), logStart, runtime.Secret)
+		waitErr := waitForCore()
+		session.exitErr = startupExitErrorText(waitErr, logFile.Tail())
 		a.handleCoreExit(session.pid, waitErr)
 		close(session.done)
 	}()
 
-	ctx, cancel := context.WithTimeout(a.coreStartContext(), 12*time.Second)
+	parentCtx := a.coreStartContext()
+	startedAt := time.Now()
+	ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 	defer cancel()
-	poll := time.NewTicker(200 * time.Millisecond)
+	poll := time.NewTimer(coreReadyPollInterval(0))
 	defer poll.Stop()
 	var readinessErr error
 	for {
-		if ctx.Err() != nil {
+		if parentCtx.Err() != nil {
 			return errors.Join(errConnectionCancelled, a.stopCore())
+		}
+		if ctx.Err() != nil {
+			return errors.Join(fmt.Errorf("等待 mihomo 就绪超时（12 秒）: %w", readinessErr), a.stopCore())
 		}
 		readinessErr = probeCoreAPI(ctx, runtime, session.pid)
 		if readinessErr == nil {
@@ -265,38 +298,60 @@ func (a *Application) startCore() (startErr error) {
 			}
 			return nil
 		}
+		if !poll.Stop() {
+			select {
+			case <-poll.C:
+			default:
+			}
+		}
+		poll.Reset(coreReadyPollInterval(time.Since(startedAt)))
 		select {
 		case <-session.done:
 			return session.exitErr
 		case <-ctx.Done():
+			if parentCtx.Err() != nil {
+				return errors.Join(errConnectionCancelled, a.stopCore())
+			}
 			return errors.Join(fmt.Errorf("等待 mihomo 就绪超时（12 秒）: %w", readinessErr), a.stopCore())
 		case <-poll.C:
 		}
 	}
 }
 
+func coreReadyPollInterval(elapsed time.Duration) time.Duration {
+	switch {
+	case elapsed < time.Second:
+		return 40 * time.Millisecond
+	case elapsed < 3*time.Second:
+		return 100 * time.Millisecond
+	default:
+		return 200 * time.Millisecond
+	}
+}
+
 // Use only this attempt's output, but never rebroadcast untrusted core text.
 // Raw core logs remain local diagnostics and may contain sensitive configuration.
 func startupExitError(waitErr error, logPath string, start int64, secret string) error {
-	reason := "mihomo 在就绪前退出"
-	if exit, ok := waitErr.(*exec.ExitError); ok {
-		reason += fmt.Sprintf("（退出码 %d）", exit.ExitCode())
-	}
+	var text []byte
 	file, err := os.Open(logPath)
 	if err == nil {
 		defer file.Close()
 		if end, err := file.Seek(0, io.SeekEnd); err == nil {
 			if _, err = file.Seek(max(start, end-(64<<10)), io.SeekStart); err == nil {
-				text, _ := io.ReadAll(io.LimitReader(file, 64<<10))
-				lines := strings.Split(string(text), "\n")
-				for i := len(lines) - 1; i >= 0; i-- {
-					line := strings.TrimSpace(lines[i])
-					if strings.Contains(line, "level=fatal") || strings.Contains(line, "level=error") {
-						return errors.Join(errConnectionPolicyPermanent, errors.New(reason+"：本次内核报告配置或资源错误；请检查订阅及外部资源。原始内核日志仅供本机排查，可能包含敏感信息，请勿分享"))
-					}
-				}
+				text, _ = io.ReadAll(io.LimitReader(file, 64<<10))
 			}
 		}
+	}
+	return startupExitErrorText(waitErr, string(text))
+}
+
+func startupExitErrorText(waitErr error, text string) error {
+	reason := "mihomo 在就绪前退出"
+	if exit, ok := waitErr.(*exec.ExitError); ok {
+		reason += fmt.Sprintf("（退出码 %d）", exit.ExitCode())
+	}
+	if alignedCoreFailure.MatchString(text) || strings.Contains(text, "level=fatal") || strings.Contains(text, "level=error") {
+		return errors.Join(errConnectionPolicyPermanent, errors.New(reason+"：本次内核报告配置或资源错误；请检查订阅及外部资源。原始内核日志仅供本机排查，可能包含敏感信息，请勿分享"))
 	}
 	return errors.New(reason + "，请在本机查看本次内核日志（可能包含敏感信息，请勿分享）")
 }
@@ -310,6 +365,7 @@ func (a *Application) enableCoreProxy(session *coreSession, mixedPort int) (bool
 		return false, nil
 	}
 	session.ready = true
+	a.clearAppliedProfilePending(session.profile.ID)
 	session.proxyStarted = true
 	err := a.proxy.Enable("127.0.0.1:"+fmt.Sprint(mixedPort), windowsProxyBypass)
 	a.proxyOn = err == nil
@@ -368,10 +424,10 @@ func (a *Application) handleCoreExit(pid int, waitErr error) {
 	}
 	a.connectionCoreExitedLocked(session, unexpected, proxyErr)
 	a.broadcastLocked()
+	a.mu.Unlock()
 	if panel != nil {
 		_ = panel.Close()
 	}
-	a.mu.Unlock()
 	if waitErr != nil {
 		a.logger.Error("mihomo 已退出", "error", waitErr)
 	} else {
@@ -398,6 +454,16 @@ func (a *Application) Stop() error {
 func (a *Application) stopCore() error {
 	a.mu.Lock()
 	session := a.core
+	if session != nil && session.tun != nil {
+		session.stopping = true
+		a.broadcastLocked()
+		a.mu.Unlock()
+		return stopTunCore(session)
+	}
+	if session == nil && a.connectionMode == connectionModeTun {
+		a.mu.Unlock()
+		return nil
+	}
 	if session == nil {
 		// Retry the complete durable recovery, including PID/journal retirement.
 		// Recover never stops a leftover process or overrides a third-party proxy.
@@ -420,6 +486,12 @@ func (a *Application) stopCore() error {
 	a.mu.Unlock()
 	if p, ok := a.proxy.(recoverableSystemProxy); ok {
 		if err := p.CheckCoreStopSafety(); err != nil {
+			a.mu.Lock()
+			if a.core == session {
+				session.stopping = false
+				a.broadcastLocked()
+			}
+			a.mu.Unlock()
 			return errors.Join(proxyErr, err)
 		}
 	}
@@ -457,13 +529,34 @@ func (a *Application) stopCore() error {
 		a.connectionCoreExitedLocked(session, false, nil)
 	}
 	a.broadcastLocked()
+	a.mu.Unlock()
 	if panel != nil {
 		_ = panel.Close()
 	}
-	a.mu.Unlock()
 	cleanupErr := a.forgetExitedCore(session.pid)
 	a.logger.Info("已断开连接")
 	return errors.Join(proxyErr, cleanupErr)
 }
 
-func openURL(url string) { _ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
+// bestEffortCoreWriter absorbs disk persistence errors so os/exec never
+// permanently closes the core stdout/stderr pipe on transient disk-full or lock overflow.
+type bestEffortCoreWriter struct {
+	dst io.Writer
+}
+
+func (w bestEffortCoreWriter) Write(p []byte) (int, error) {
+	_, _ = w.dst.Write(p)
+	return len(p), nil
+}
+
+func openURL(url string) {
+	if url == "" {
+		return
+	}
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	cmd.SysProcAttr = hiddenProcessAttrs()
+	cmd.SysProcAttr.HideWindow = false // Suppress console creation, not the opened browser window.
+	if cmd.Start() == nil {
+		go cmd.Wait()
+	}
+}

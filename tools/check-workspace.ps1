@@ -4,10 +4,12 @@ param(
     [string]$WorkspaceRoot = '',
     [switch]$AllowUnpublished,
     [switch]$RequireGeoData,
-    [switch]$VerifyPayload
+    [switch]$VerifyPayload,
+    [switch]$VerifyAdoptedRelease
 )
 
-# Read-only: never runs a launcher/core, extracts an archive, or changes files.
+# Never starts the launcher/core or writes to the release/runtime areas. Signed TUN
+# verification uses its own scratch directory; a failed check retains the evidence.
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) { $WorkspaceRoot = Split-Path -Parent $PSScriptRoot }
 $script:Problems = New-Object 'System.Collections.Generic.List[string]'
@@ -234,6 +236,80 @@ function Check-LicenseIndex($Archive, $NoticeRecords) {
     } catch { Add-Problem ("Cannot validate ZIP license index: {0}" -f $_.Exception.Message) }
     finally { if ($null -ne $reader) { $reader.Dispose() } }
 }
+# Keep the cleanup capability local to this invocation. Never discover/delete old runs.
+$script:TunScratch = $null
+$script:TunNames = @('MihomoLite.exe','mihomo.exe','MihomoLite-TUN-Setup.exe','tun-release.json','tun-release.sig')
+function Assert-PlainVerificationDirectory([string]$Path) {
+    $cursor = [IO.DirectoryInfo]::new($Path)
+    while ($null -ne $cursor) {
+        $attr = [IO.File]::GetAttributes($cursor.FullName)
+        if (-not ($attr -band [IO.FileAttributes]::Directory) -or ($attr -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Not a plain verification directory: '$($cursor.FullName)'."
+        }
+        $cursor = $cursor.Parent
+    }
+}
+function New-TunVerificationScratch {
+    if ($null -ne $script:TunScratch) { throw 'A verification scratch directory was already allocated.' }
+    $parent = $script:Root
+    Assert-PlainVerificationDirectory $parent
+    foreach ($part in @('.cache','tests','release-tun-verify')) {
+        $parent = [IO.Path]::Combine($parent, $part)
+        [void][IO.Directory]::CreateDirectory($parent)
+        Assert-PlainVerificationDirectory $parent
+    }
+    $id = [guid]::NewGuid()
+    $path = [IO.Path]::Combine($parent, ('run-' + $id.ToString('N')))
+    # No -Force: fail on a pre-existing leaf, even if empty.
+    $created = New-Item -Path $path -ItemType Directory -ErrorAction Stop
+    if ($created.FullName -cne $path) { throw 'Unexpected verification scratch location.' }
+    $script:TunScratch = [pscustomobject]@{ Id=$id; Path=$path; Hashes=@{}; Verified=$false }
+    Assert-PlainVerificationDirectory $path
+    return $path
+}
+function Complete-TunVerificationScratch {
+    $run = $script:TunScratch
+    if ($null -eq $run) { return }
+    if ($script:Problems.Count -eq 0) {
+        $handles = @{}
+        try {
+            $parent = [IO.Path]::GetFullPath((Join-Path $script:Root '.cache/tests/release-tun-verify'))
+            $expected = [IO.Path]::Combine($parent, ('run-' + $run.Id.ToString('N')))
+            if (-not $run.Verified -or $run.Path -cne $expected -or $run.Hashes.Count -ne $script:TunNames.Count) {
+                throw 'Cannot establish ownership and completed verification of this run.'
+            }
+            Assert-PlainVerificationDirectory $expected
+            $items = @(Get-ChildItem -LiteralPath $expected -Force -ErrorAction Stop)
+            if ($items.Count -ne $script:TunNames.Count) { throw 'Unexpected verification scratch contents.' }
+            foreach ($item in $items) {
+                if ($item -isnot [IO.FileInfo] -or $item.Name -cnotin $script:TunNames -or
+                    ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly))) {
+                    throw 'Verification scratch contains an unexpected file, directory, link or read-only item.'
+                }
+                # Check all five before unlinking even one. Keep them locked against writes/renames.
+                $stream = [IO.File]::Open($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                $handles[$item.Name] = $stream
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() -cne $run.Hashes[$item.Name]) {
+                    throw 'Verification scratch contents changed after extraction.'
+                }
+            }
+            foreach ($name in $script:TunNames) {
+                $target = [IO.Path]::Combine($expected, $name)
+                Assert-PlainVerificationDirectory $expected
+                if ([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) { throw 'Verification scratch file became a link.' }
+                $handles[$name].Dispose()
+                [IO.File]::Delete($target)
+            }
+            Assert-PlainVerificationDirectory $expected
+            [IO.Directory]::Delete($expected, $false) # empty only; never recursively remove anything
+            $script:TunScratch = $null
+            Write-Output 'TUN verification scratch reclaimed (5 files; current run only).'
+            return
+        } catch { Add-Problem ('Cannot reclaim this TUN verification scratch: ' + $_.Exception.Message) }
+        finally { foreach ($stream in $handles.Values) { $stream.Dispose() } }
+    }
+    Write-Output ('TUN verification scratch retained for inspection: ' + $run.Path)
+}
 function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
     $archive = $null
     try {
@@ -261,7 +337,10 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
             $requiredFiles += @('MihomoLite/data/geosite.dat', 'MihomoLite/data/geoip.dat')
         }
         # Local setup is optional only for historical ZIP compatibility; strong mode still hashes every entry.
+        $tunFiles = @($script:TunNames | ForEach-Object { 'MihomoLite/tun-update/' + $_ })
+        $hasTun = @($archive.Entries | Where-Object { $_.FullName.StartsWith('MihomoLite/tun-update/', [StringComparison]::Ordinal) }).Count -gt 0
         $fixedFiles = $requiredFiles + $publicDocs + $optionalPublicDocs + @('MihomoLite/setup.ps1', 'MihomoLite/UPDATE.md', 'MihomoLite/launcher.example.json', 'MihomoLite/LICENSE', 'MihomoLite/THIRD_PARTY_NOTICES.md', 'MihomoLite/data/geosite.dat', 'MihomoLite/data/geoip.dat', 'MihomoLite/data/Country.mmdb')
+        if ($hasTun) { $fixedFiles += $tunFiles; $requiredFiles += $tunFiles }
         if ($noticePolicy) {
             $noticeRecords = Get-NoticeRecords $payloadRecords
             Check-LicenseIndex $archive $noticeRecords
@@ -276,6 +355,7 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
             }
             $fixedFiles = @($fixedFiles | Where-Object { $_ -cnotin @('MihomoLite/setup.ps1', 'MihomoLite/UPDATE.md') })
         }
+        $zipProblemsBefore = $script:Problems.Count
         foreach ($entry in $archive.Entries) {
             $isDirectory = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
             $name = Get-SafeSegments $entry.FullName 'ZIP entry' -DirectoryEntry:$isDirectory
@@ -300,7 +380,7 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
                 Add-Problem "ZIP contains a forbidden browser/database file: '$name'."
             }
             if ($isDirectory) {
-                if ($name -cnotin @('MihomoLite', 'MihomoLite/data', 'MihomoLite/runtime', 'MihomoLite/data/ui', 'MihomoLite/docs') -and -not ($noticePolicy -and $noticeDirectories -ccontains $name) -and -not $name.StartsWith('MihomoLite/data/ui/', [StringComparison]::Ordinal)) {
+                if ($name -cnotin @('MihomoLite', 'MihomoLite/data', 'MihomoLite/runtime', 'MihomoLite/data/ui', 'MihomoLite/docs', 'MihomoLite/tun-update') -and -not ($noticePolicy -and $noticeDirectories -ccontains $name) -and -not $name.StartsWith('MihomoLite/data/ui/', [StringComparison]::Ordinal)) {
                     Add-Problem "ZIP contains a directory outside the payload whitelist: '$name'."
                 }
             } else {
@@ -329,7 +409,8 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
                 }
             }
             if (-not $isDirectory -and $leaf -ieq 'MihomoLite.exe') {
-                if ($name -cne 'MihomoLite/MihomoLite.exe') { Add-Problem "ZIP contains a launcher at an unexpected path: '$name'." }
+                if ($name -ceq 'MihomoLite/tun-update/MihomoLite.exe') { if ($entryHash -cne $ExpectedHash -or $entry.Length -ne $ExpectedSize) { Add-Problem 'TUN launcher differs from root launcher.' } }
+                elseif ($name -cne 'MihomoLite/MihomoLite.exe') { Add-Problem "ZIP contains a launcher at an unexpected path: '$name'." }
                 else { [void]$executables.Add($entry) }
             }
         }
@@ -340,6 +421,35 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
             foreach ($name in $payloadRecords.Keys) {
                 if (-not $payloadSeen.Contains($name)) { Add-Problem "manifest.files entry is missing from ZIP: '$name'." }
             }
+        }
+        if ($hasTun -and $script:Problems.Count -eq $zipProblemsBefore) {
+            if (-not $strongPayload) { throw 'TUN release requires complete strong payload records.' }
+            $verifyRoot = New-TunVerificationScratch
+            $copyBuf = New-Object byte[] 65536
+            foreach ($name in $script:TunNames) {
+                $entry = $archive.GetEntry('MihomoLite/tun-update/' + $name)
+                if ($null -eq $entry -or $entry.Length -le 0 -or $entry.Length -gt 99614720) { throw 'Invalid/missing TUN release entry.' }
+                Assert-PlainVerificationDirectory $verifyRoot
+                $target = [IO.Path]::Combine($verifyRoot, $name)
+                $inStream = $entry.Open()
+                try {
+                    $outStream = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try {
+                        [long]$written = 0
+                        while (($read = $inStream.Read($copyBuf, 0, $copyBuf.Length)) -gt 0) {
+                            $written += $read
+                            if ($written -gt 99614720) { throw 'Extracted TUN payload exceeds maximum size.' }
+                            $outStream.Write($copyBuf, 0, $read)
+                        }
+                    } finally { $outStream.Dispose() }
+                } finally { $inStream.Dispose() }
+                $verifiedHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($verifiedHash -cne $payloadRecords['MihomoLite/tun-update/' + $name].sha256) { throw 'Extracted TUN payload hash mismatch.' }
+                $script:TunScratch.Hashes[$name] = $verifiedHash
+            }
+            . (Join-Path $PSScriptRoot 'verify-release-tun.ps1')
+            Assert-ReleaseTunBundle $verifyRoot $version $ExpectedHash $payloadRecords['MihomoLite/runtime/mihomo.exe'].sha256
+            $script:TunScratch.Verified = $true
         }
         if ($executables.Count -ne 1) { Add-Problem "ZIP must contain exactly one MihomoLite/MihomoLite.exe; found $($executables.Count)." }
         else {
@@ -358,8 +468,26 @@ try {
     $script:RootPrefix = $script:Root + [IO.Path]::DirectorySeparatorChar
 } catch { Write-Error $_.Exception.Message; exit 1 }
 
-$rootDirectories = @('cmd', 'assets', 'tests', 'tools', 'docs', 'archive', '.cache', 'data', 'runtime', 'logs', 'release', '.git', '.vscode', '.github', 'LICENSES')
-$rootFiles = @('MihomoLite.exe', '.gitignore', 'go.mod', 'go.sum', 'build.ps1', 'setup.ps1', 'example.yaml', 'README.md', 'UPDATE.md', 'AGENTS.md', 'WORKSPACE.md', 'CURRENT.json', 'launcher.json', 'THIRD_PARTY_NOTICES.md')
+if ($VerifyAdoptedRelease -and (-not $VerifyPayload -or $AllowUnpublished)) {
+    throw '-VerifyAdoptedRelease requires -VerifyPayload and cannot be used with -AllowUnpublished.'
+}
+try {
+    . (Join-Path $PSScriptRoot 'workspace-layout.ps1')
+    $layout = Get-WorkspaceDailyLayout $script:Root
+} catch { Write-Output ('Workspace layout FAILED: ' + $_.Exception.Message); exit 1 }
+$rootDirectories = @('cmd', 'assets', 'tests', 'tools', 'docs', 'archive', '.cache', 'release', '.git', '.vscode', '.github', 'LICENSES')
+$rootFiles = @('.gitignore', 'go.mod', 'go.sum', 'build.ps1', 'setup.ps1', 'example.yaml', 'README.md', 'UPDATE.md', 'AGENTS.md', 'WORKSPACE.md', 'CURRENT.json', 'THIRD_PARTY_NOTICES.md')
+if ($layout.prefix) {
+    $rootDirectories += 'app'
+    Check-Whitelist (Join-Path $script:Root 'app') @('data','runtime','logs','tun-update','release','.cache','archive') @('MihomoLite.exe','launcher.json') 'app/'
+    $mirrorDirectory = Get-SafeWorkspacePath 'app/release' 'App release identity directory'
+    if ($mirrorDirectory -and (Test-Path -LiteralPath $mirrorDirectory -PathType Container)) {
+        Check-Whitelist $mirrorDirectory @() @('current.json') 'app/release'
+    }
+} else {
+    $rootDirectories += @('data','runtime','logs','tun-update')
+    $rootFiles += @('MihomoLite.exe','launcher.json')
+}
 Check-Whitelist $script:Root $rootDirectories $rootFiles 'Workspace root'
 $githubPath = Get-SafeWorkspacePath '.github' '.github'
 if ($null -ne $githubPath -and (Test-Path -LiteralPath $githubPath -PathType Container)) {
@@ -372,12 +500,12 @@ if ($null -ne $cachePath -and (Test-Path -LiteralPath $cachePath -PathType Conta
     Check-Whitelist $cachePath @('build', 'tests', 'toolchain', 'downloads', 'package') @('README.md') '.cache'
 }
 
-$binaryPath = Get-SafeWorkspacePath 'MihomoLite.exe' 'Root binary'
+$binaryPath = Get-SafeWorkspacePath $layout.binary 'Daily launcher'
 $rootHash = $null
 $rootSize = $null
 $binaryInfo = $null
 if ($null -ne $binaryPath) {
-    if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { Add-Problem 'The sole root launcher MihomoLite.exe is missing.' }
+    if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { Add-Problem "The sole daily launcher $($layout.binary) is missing." }
     else {
         try { $binaryInfo = Get-Item -LiteralPath $binaryPath; $rootSize = $binaryInfo.Length }
         catch { Add-Problem ("Cannot inspect root binary: {0}" -f $_.Exception.Message) }
@@ -397,20 +525,42 @@ if ($null -ne $sourcePath) {
         }
     } catch { Add-Problem ("Cannot read AppVersion source: {0}" -f $_.Exception.Message) }
 }
-if ($null -ne $binaryInfo -and $null -ne $version) {
-    try {
-        foreach ($field in @('ProductVersion', 'FileVersion')) {
-            $value = [string]$binaryInfo.VersionInfo.$field
-            if ($value.Trim() -cne $version) { Add-Problem "Root EXE $field '$value' does not match source AppVersion '$version'." }
-        }
-    } catch { Add-Problem ("Cannot read root EXE version resources: {0}" -f $_.Exception.Message) }
-}
-
 $currentPath = Get-SafeWorkspacePath 'CURRENT.json' 'CURRENT.json'
 $releasePath = Get-SafeWorkspacePath 'release' 'release'
 $current = $null
 if ($null -ne $currentPath -and (Test-Path -LiteralPath $currentPath -PathType Leaf)) { $current = Read-JsonObject $currentPath 'CURRENT.json' }
 elseif (-not $AllowUnpublished) { Add-Problem 'CURRENT.json is required in strict mode; use -AllowUnpublished only before publication.' }
+
+$sourceVersion = $version
+$versionLabel = 'source AppVersion'
+if ($VerifyAdoptedRelease) {
+    if ($null -eq $current -or $current.version -isnot [string] -or $current.version -cnotmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+        Add-Problem 'Verification of the adopted release requires a valid CURRENT.json.version.'
+    } else {
+        $version = $current.version
+        $versionLabel = 'adopted version'
+        if ($sourceVersion -cne $version) { Write-Output "Source AppVersion '$sourceVersion' differs; verifying the adopted '$version' release only (not a source-build comparison)." }
+    }
+}
+if ($null -ne $binaryInfo -and $null -ne $version) {
+    try {
+        foreach ($field in @('ProductVersion', 'FileVersion')) {
+            $value = [string]$binaryInfo.VersionInfo.$field
+            if ($value.Trim() -cne $version) { Add-Problem "Root EXE $field '$value' does not match $versionLabel '$version'." }
+        }
+    } catch { Add-Problem ("Cannot read root EXE version resources: {0}" -f $_.Exception.Message) }
+}
+
+$localTunPath = Get-SafeWorkspacePath $layout.bundle 'Local TUN update bundle'
+if ($null -ne $localTunPath -and (Test-Path -LiteralPath $localTunPath)) {
+    try {
+        $localCore = Get-SafeWorkspacePath $layout.core 'Local TUN core'
+        if ($null -eq $localCore -or $null -eq $version -or $null -eq $rootHash) { throw 'Cannot bind local TUN bundle to the launcher/core.' }
+        $localCoreHash = Get-ActualHash $localCore 'local TUN core'
+        . (Join-Path $PSScriptRoot 'verify-release-tun.ps1')
+        Assert-ReleaseTunBundle $localTunPath $version $rootHash $localCoreHash
+    } catch { Add-Problem ('Local TUN bundle validation failed: ' + $_.Exception.Message) }
+}
 
 $expectedZipName = $null
 if ($null -ne $version -and $null -ne $rootHash) { $expectedZipName = 'MihomoLite-v' + $version + '-' + $rootHash.Substring(0, 12) + '-win-x64.zip' }
@@ -428,7 +578,7 @@ if ($null -ne $current) {
     elseif ($current.provenance -ceq 'adopted-existing-binary' -and $current.sourceVerified) { Add-Problem 'An adopted-existing-binary must have sourceVerified=false.' }
     elseif ($current.provenance -ceq 'source-build' -and -not $current.sourceVerified) { Add-Problem 'A source-build must have sourceVerified=true.' }
     Test-IsoTime $current.recordedAt 'CURRENT.json.recordedAt'
-    Check-BinaryDescriptor $current.binary 'MihomoLite.exe' 'CURRENT.json.binary' $rootHash $rootSize
+    Check-BinaryDescriptor $current.binary $layout.binary 'CURRENT.json.binary' $rootHash $rootSize
     if (-not (Has-Property $current 'release')) { Add-Problem 'CURRENT.json.release is required (an object, or null before publication).' }
     elseif ($null -eq $current.release) {
         if (-not $AllowUnpublished) { Add-Problem 'CURRENT.json.release is null: run tools/package.ps1 before a strict publication check.' }
@@ -445,6 +595,16 @@ if ($null -ne $current) {
     if ($null -ne $manifestPath) { $manifest = Read-JsonObject $manifestPath 'release/current.json' }
 }
 
+if ($layout.prefix) {
+    $mirror = Get-SafeWorkspacePath 'app/release/current.json' 'App release identity mirror'
+    if (-not $mirror -or -not (Test-Path -LiteralPath $mirror -PathType Leaf)) {
+        Add-Problem 'The controlled app/ installation requires its local release identity mirror.'
+    } elseif ($hasPublishedRelease -and $manifest) {
+        if ((Get-ActualHash $mirror 'app release identity mirror') -cne (Get-ActualHash $manifestPath 'published release manifest')) {
+            Add-Problem 'The app/ release identity mirror differs from release/current.json.'
+        }
+    }
+}
 if ($null -ne $releasePath -and (Test-Path -LiteralPath $releasePath -PathType Container)) {
     $allowedReleaseFiles = @('current.json', 'SHA256SUMS.txt', 'README.md')
     if ($hasPublishedRelease -and $null -ne $expectedZipName) { $allowedReleaseFiles += $expectedZipName }
@@ -471,7 +631,7 @@ if ($noticePolicy) {
         [void](Test-HashValue $source.sha256 'noticeManifest.sha256')
         if (-not (Is-Size $source.size) -or $source.size -le 0) { Add-Problem 'noticeManifest.size must be a positive integer.' }
     }
-    if ($manifest.sourceArchives -isnot [Array]) { Add-Problem 'release/current.json.sourceArchives must be an explicit array.' }
+    if ($manifest.sourceArchives -isnot [Array] -or $manifest.sourceArchives.Count -eq 0) { Add-Problem 'release/current.json.sourceArchives must be a non-empty array.' }
     $archiveSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $sourceBatch = [string]$manifest.noticeManifest.path
     if ($sourceBatch.LastIndexOf('/') -ge 0) { $sourceBatch = $sourceBatch.Substring(0, $sourceBatch.LastIndexOf('/') + 1) }
@@ -530,11 +690,14 @@ if ($null -ne $manifest) {
     }
 }
 
+# A later manifest/ZIP problem must retain the same evidence as a signature failure.
+Complete-TunVerificationScratch
 if ($script:Problems.Count -gt 0) {
     Write-Output ("Workspace constraints FAILED ({0} problem(s)):" -f $script:Problems.Count)
     foreach ($problem in $script:Problems) { Write-Output (" - " + $problem) }
     exit 1
 }
-if (-not $hasPublishedRelease) { Write-Output 'Workspace constraints OK (unpublished; no published release ZIP adopted).' }
+if ($VerifyAdoptedRelease) { Write-Output ('Adopted release constraints OK: {0}, binary {1}, release {2}.' -f $version, $rootHash.Substring(0, 12), $expectedZipName) }
+elseif (-not $hasPublishedRelease) { Write-Output 'Workspace constraints OK (unpublished; no published release ZIP adopted).' }
 else { Write-Output ("Workspace constraints OK: {0}, binary {1}, release {2}." -f $version, $rootHash.Substring(0, 12), $expectedZipName) }
 exit 0

@@ -663,7 +663,7 @@ func parseVMessLink(link string) (shareProxy, error) {
 	}
 	path, host := q.take("path"), q.take("host")
 	if network == "grpc" {
-		if host != "" {
+		if host != "" || len(q.values["serviceName"]) > 0 {
 			return p, errShareParams
 		}
 		q.values["serviceName"] = []string{path}
@@ -676,6 +676,9 @@ func parseVMessLink(link string) (shareProxy, error) {
 	}
 	// Remove VMess JSON's header type, which is not its transport name.
 	delete(q.values, "type")
+	if len(q.values["network"]) > 0 {
+		return p, errShareParams
+	}
 	q.values["network"] = []string{network}
 	if err := applyShareTransport(&p, q); err != nil {
 		return p, err

@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -12,6 +13,11 @@ import (
 func init() {
 	autoRunKey = isolatedRegistryBase() + "\\Run"
 	newApplicationProxy = func() systemProxy { return &WindowsProxy{backend: isolatedProxyBackend{}} }
+	if instanceNamespace != "" {
+		acquireApplicationProxyRecoveryGuard = func() (func(), error) {
+			return acquireNamedProxyRecoveryGuard(`Local\MihomoLite.Tests.ProxyRecovery.` + instanceNamespace)
+		}
+	}
 }
 
 func isolatedRegistryBase() string      { return "Software\\MihomoLite\\Tests\\" + instanceNamespace }

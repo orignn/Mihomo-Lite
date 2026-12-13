@@ -361,6 +361,8 @@ type subscriptionPolicyDownload struct {
 	subscriptionDownload
 	NotModified bool
 	Cache       *subscriptionDownloadCache
+	// Retain field presence (including repeated lines) until the saved YAML is verified.
+	notModifiedUserinfo []string
 }
 
 func (download subscriptionPolicyDownload) cacheForContent(content []byte) *subscriptionDownloadCache {
@@ -603,7 +605,7 @@ func downloadSubscriptionRoute(total context.Context, address string, policy sub
 			if subscriptionResponseAllowsCache(resp.Header) && validSubscriptionDownloadCache(&cache) {
 				next = &cache
 			}
-			return subscriptionPolicyDownload{NotModified: true, Cache: next, subscriptionDownload: subscriptionDownload{Traffic: parseSubscriptionInfo(strings.Join(resp.Header.Values("Subscription-Userinfo"), ";"), nil)}}, nil
+			return subscriptionPolicyDownload{NotModified: true, Cache: next, notModifiedUserinfo: resp.Header.Values("Subscription-Userinfo")}, nil
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()

@@ -6,9 +6,7 @@ import (
 	"debug/buildinfo"
 	"debug/pe"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -91,8 +89,8 @@ func p0p1HasIsolatedTag(info *debug.BuildInfo) bool {
 // every fixture and every private HKCU change in this file.
 func p0p1RequireIsolatedLauncher(t *testing.T) string {
 	t.Helper()
-	if os.Getenv("MIHOMOLITE_TEST_CONSOLE") != "1" {
-		t.Skip("opt in with MIHOMOLITE_TEST_CONSOLE=1 and an isolated MIHOMOLITE_TEST_LAUNCHER")
+	if os.Getenv(launcherIntegrationGate) != "1" {
+		t.Skip("opt in with " + launcherIntegrationGate + "=1 and an isolated MIHOMOLITE_TEST_LAUNCHER")
 	}
 	if !p0p1NamespacePattern.MatchString(instanceNamespace) {
 		t.Fatalf("runner needs a nonempty, path-safe P0P1 instance namespace, got %q", instanceNamespace)
@@ -141,37 +139,30 @@ func p0p1RequireIsolatedLauncher(t *testing.T) string {
 	return exe
 }
 
-func p0p1StartConsoleTestLauncher(t *testing.T, silent bool) *consoleTestLauncher {
-	t.Helper()
-	p0p1RequireIsolatedLauncher(t)
-	// This fixture intentionally has no core. Parent-owned core tests use their
-	// own fixture; inherited core settings must not weaken disabled-menu checks.
-	t.Setenv("MIHOMOLITE_TEST_CORE", "")
-	t.Setenv("MIHOMOLITE_TEST_SYSTEM_PROXY", "")
-	return startConsoleTestLauncher(t, silent)
-}
-
 func p0p1WindowPID(hwnd uintptr) uint32 {
 	var pid uint32
 	user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	return pid
 }
 
-func p0p1TrayWindow(t *testing.T, f *consoleTestLauncher) uintptr {
+func p0p1TrayWindow(t *testing.T, f *launcherTestFixture) uintptr {
 	t.Helper()
 	select {
 	case <-f.done:
 		t.Fatal("owned fixture already exited")
 	default:
 	}
-	hwnd := consoleTrayFor(f.cmd.Process.Pid)
+	hwnd := trayTestWindowFor(f.cmd.Process.Pid)
 	if hwnd == 0 || p0p1WindowPID(hwnd) != uint32(f.cmd.Process.Pid) {
-		t.Fatal("cannot prove the SystrayClass window belongs to this fixture")
+		t.Fatalf("cannot prove the %s window belongs to this fixture", trayHostClass)
+	}
+	if shown, _, _ := user32.NewProc("IsWindowVisible").Call(hwnd); shown != 0 {
+		t.Fatal("tray host window must be hidden")
 	}
 	return hwnd
 }
 
-func p0p1PostOwned(t *testing.T, f *consoleTestLauncher, hwnd uintptr, message uint32, wparam, lparam uintptr) {
+func p0p1PostOwned(t *testing.T, f *launcherTestFixture, hwnd uintptr, message uint32, wparam, lparam uintptr) {
 	t.Helper()
 	if hwnd == 0 || p0p1WindowPID(hwnd) != uint32(f.cmd.Process.Pid) {
 		t.Fatal("refusing to post a message to an unowned window")
@@ -211,12 +202,14 @@ type p0p1NativeMenuItem struct {
 	State uint32
 }
 
-func p0p1OpenMenu(t *testing.T, f *consoleTestLauncher) p0p1NativeMenu {
+func p0p1OpenMenu(t *testing.T, f *launcherTestFixture) p0p1NativeMenu {
 	t.Helper()
 	tray := p0p1TrayWindow(t, f)
-	p0p1PostOwned(t, f, tray, 0x0401, 100, 0x0205) // Native tray callback, WM_RBUTTONUP.
+	// VERSION_4: use the (-1, -1) coordinate sentinel for the icon/cursor
+	// anchor, with the icon ID in HIWORD and WM_CONTEXTMENU in LOWORD.
+	p0p1PostOwned(t, f, tray, trayNotifyMessage, 0xffffffff, uintptr(trayNotifyID)<<16|0x007b)
 	var menu p0p1NativeMenu
-	consoleEventually(t, 5*time.Second, "owned native tray popup and HMENU", func() bool {
+	trayTestEventually(t, 5*time.Second, "owned native tray popup and HMENU", func() bool {
 		menu.popup = p0p1PopupFor(f.cmd.Process.Pid)
 		if menu.popup == 0 {
 			return false
@@ -228,7 +221,7 @@ func p0p1OpenMenu(t *testing.T, f *consoleTestLauncher) p0p1NativeMenu {
 	return menu
 }
 
-func p0p1CloseMenu(t *testing.T, f *consoleTestLauncher, menu p0p1NativeMenu) {
+func p0p1CloseMenu(t *testing.T, f *launcherTestFixture, menu p0p1NativeMenu) {
 	t.Helper()
 	if menu.popup == 0 || p0p1WindowPID(menu.popup) != uint32(f.cmd.Process.Pid) {
 		return
@@ -236,10 +229,10 @@ func p0p1CloseMenu(t *testing.T, f *consoleTestLauncher, menu p0p1NativeMenu) {
 	// EndMenu is thread-local. WM_CANCELMODE is dispatched on this fixture's
 	// menu-owning thread instead of cancelling a user's unrelated popup.
 	_, _ = p0p1Send(menu.popup, 0x001f)
-	if tray := consoleTrayFor(f.cmd.Process.Pid); tray != 0 && p0p1WindowPID(tray) == uint32(f.cmd.Process.Pid) {
+	if tray := trayTestWindowFor(f.cmd.Process.Pid); tray != 0 && p0p1WindowPID(tray) == uint32(f.cmd.Process.Pid) {
 		_, _ = p0p1Send(tray, 0x001f)
 	}
-	consoleEventually(t, 3*time.Second, "owned popup cancellation", func() bool { return p0p1PopupFor(f.cmd.Process.Pid) == 0 })
+	trayTestEventually(t, 3*time.Second, "owned popup cancellation", func() bool { return p0p1PopupFor(f.cmd.Process.Pid) == 0 })
 }
 
 func p0p1MenuState(handle uintptr, position int) uint32 {
@@ -253,65 +246,93 @@ func p0p1MenuTitle(handle uintptr, position int) string {
 	return windows.UTF16ToString(text[:])
 }
 
-func p0p1AssertMenu(t *testing.T, f *consoleTestLauncher, autoStart, closeToTray bool) []p0p1NativeMenuItem {
+func p0p1AssertMenu(t *testing.T, f *launcherTestFixture) {
 	t.Helper()
 	state := f.state()
 	if state.Version != AppVersion {
 		t.Fatal("native lifecycle menu assertions require a valid current HTTP state")
 	}
-	connectTitle := "连接"
-	if state.Running {
-		connectTitle = "断开连接"
+	type expectedItem struct {
+		Title   string
+		ID      uint32
+		Enabled bool
 	}
-	connectDisabled := state.Busy || (!state.CanConnect && !state.CanDisconnect)
-	restartDisabled := !state.Running || state.Busy
+	connection := expectedItem{"断开连接", trayCommandDisconnect, state.CanDisconnect}
+	switch {
+	case state.ConnectionMode == connectionModeTun && state.Busy && !state.Running && state.CanDisconnect:
+		connection.Title = "取消 TUN 连接"
+	case state.ConnectionRetry.Active:
+		connection.Title = "取消自动连接"
+	case !state.Running:
+		connection = expectedItem{"连接", trayCommandConnect, state.CanConnect && !state.Busy}
+		if state.ConnectionMode == connectionModeTun {
+			connection.Title = "连接 TUN"
+		}
+	}
+	want := [...]expectedItem{
+		{"打开启动器页面", trayCommandLauncher, true},
+		{"打开节点面板 (Zashboard)", trayCommandPanel, trayPanelReady(state)},
+		{}, // separator
+		connection,
+		{"重启连接", trayCommandRestart, state.Running && !state.Busy && state.ConnectionMode != connectionModeTun},
+		{}, // separator
+		{"退出", trayCommandQuit, true},
+	}
+	// The tray worker's state can lag HTTP briefly. The HMENU is built once
+	// per popup, so reopen a fresh menu instead of polling a frozen snapshot.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		items := p0p1ReadMenu(t, f)
+		var mismatch string
+		for index, expected := range want {
+			item := items[index]
+			separator := expected.ID == 0
+			if item.State == ^uint32(0) || (item.State&0x0800 != 0) != separator || item.State&8 != 0 {
+				t.Fatalf("native item %d: %+v, want valid unchecked item, separator=%v", index, item, separator)
+			}
+			if item.Title != expected.Title || !separator && (item.ID != expected.ID || (item.State&3 == 0) != expected.Enabled) {
+				mismatch = fmt.Sprintf("native item %d: %+v, want title %q ID=%d enabled=%v", index, item, expected.Title, expected.ID, expected.Enabled)
+				if index != 1 && index != 3 && index != 4 {
+					t.Fatal(mismatch) // Only connection-dependent rows can lag HTTP.
+				}
+				break
+			}
+		}
+		if mismatch == "" {
+			t.Logf("native menu snapshot: %+v", items)
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal(mismatch)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func p0p1ReadMenu(t *testing.T, f *launcherTestFixture) (items [7]p0p1NativeMenuItem) {
+	t.Helper()
 	menu := p0p1OpenMenu(t, f)
 	defer p0p1CloseMenu(t, f, menu)
-	consoleEventually(t, 5*time.Second, "menu checkbox and lifecycle synchronization", func() bool {
-		auto, close, silent := p0p1MenuState(menu.handle, 6), p0p1MenuState(menu.handle, 7), p0p1MenuState(menu.handle, 8)
-		connect, restart, panel := p0p1MenuState(menu.handle, 3), p0p1MenuState(menu.handle, 4), p0p1MenuState(menu.handle, 2)
-		return auto != ^uint32(0) && close != ^uint32(0) && silent != ^uint32(0) && connect != ^uint32(0) && restart != ^uint32(0) && panel != ^uint32(0) &&
-			(auto&8 != 0) == autoStart && (close&8 != 0) == closeToTray && (silent&8 != 0) == state.SilentStart &&
-			(connect&3 != 0) == connectDisabled && (restart&3 != 0) == restartDisabled && (panel&3 != 0) == !state.HasPanelURL && p0p1MenuTitle(menu.handle, 3) == connectTitle
-	})
-	count, _, _ := user32.NewProc("GetMenuItemCount").Call(menu.handle)
-	if int32(count) != 11 {
-		t.Fatalf("native tray menu has %d items, want exactly 11 including separators", int32(count))
+	if count, _, _ := user32.NewProc("GetMenuItemCount").Call(menu.handle); int32(count) != int32(len(items)) {
+		t.Fatalf("native tray menu has %d items, want exactly %d including separators", int32(count), len(items))
 	}
-	titles := []string{"显示控制台", "启动器页面", "Zashboard 面板", connectTitle, "重启连接", "", "开机自启", "关闭窗口最小化到托盘", "静默启动到托盘", "", "退出"}
-	items := make([]p0p1NativeMenuItem, 11)
+	if index, _, _ := user32.NewProc("GetMenuDefaultItem").Call(menu.handle, 1, 0); int32(index) != 0 {
+		t.Fatalf("native default (bold) item position = %d, want launcher at 0", int32(index))
+	}
 	for index := range items {
-		var text [256]uint16
-		user32.NewProc("GetMenuStringW").Call(menu.handle, uintptr(index), uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), 0x0400)
 		id, _, _ := user32.NewProc("GetMenuItemID").Call(menu.handle, uintptr(index))
-		items[index] = p0p1NativeMenuItem{Title: windows.UTF16ToString(text[:]), ID: uint32(id), State: p0p1MenuState(menu.handle, index)}
-		item := items[index]
-		if item.State == ^uint32(0) || item.Title != titles[index] {
-			t.Fatalf("native item %d: %+v, want title %q", index, item, titles[index])
-		}
-		separator := index == 5 || index == 9
-		if (item.State&0x0800 != 0) != separator {
-			t.Fatalf("native item %d has wrong separator flag: %#x", index, item.State)
-		}
-		if separator {
-			continue
-		}
-		if item.ID != uint32(index+1) {
-			t.Fatalf("native item %d command ID=%d, want %d", index, item.ID, index+1)
-		}
-		wantDisabled := (index == 2 && !state.HasPanelURL) || (index == 3 && connectDisabled) || (index == 4 && restartDisabled)
-		wantChecked := (index == 6 && autoStart) || (index == 7 && closeToTray) || (index == 8 && state.SilentStart)
-		if (item.State&3 != 0) != wantDisabled || (item.State&8 != 0) != wantChecked {
-			t.Fatalf("native item %d flags=%#x, want disabled=%v checked=%v", index, item.State, wantDisabled, wantChecked)
-		}
+		items[index] = p0p1NativeMenuItem{Title: p0p1MenuTitle(menu.handle, index), ID: uint32(id), State: p0p1MenuState(menu.handle, index)}
 	}
-	t.Logf("native menu snapshot: %+v", items)
 	return items
 }
 
-func p0p1Command(t *testing.T, f *consoleTestLauncher, id uint32) {
+func p0p1Command(t *testing.T, f *launcherTestFixture, id uint32) {
 	t.Helper()
-	p0p1PostOwned(t, f, p0p1TrayWindow(t, f), 0x0111, uintptr(id), 0)
+	switch id {
+	case trayCommandLauncher, trayCommandPanel, trayCommandConnect, trayCommandRestart, trayCommandQuit, trayCommandDisconnect:
+		p0p1PostOwned(t, f, p0p1TrayWindow(t, f), 0x0111, uintptr(id), 0)
+	default:
+		t.Fatalf("refusing to post unknown tray command ID %d", id)
+	}
 }
 
 type p0p1IconIdentifier struct {
@@ -368,9 +389,9 @@ func TestP0P1ShellRectHRESULT(t *testing.T) {
 	}
 }
 
-func p0p1AssertIconRegistration(t *testing.T, f *consoleTestLauncher) {
+func p0p1AssertIconRegistration(t *testing.T, f *launcherTestFixture) {
 	t.Helper()
-	identifier := p0p1IconIdentifier{Wnd: windows.Handle(p0p1TrayWindow(t, f)), ID: 100}
+	identifier := p0p1IconIdentifier{Wnd: windows.Handle(p0p1TrayWindow(t, f)), ID: trayNotifyID}
 	identifier.Size = uint32(unsafe.Sizeof(identifier))
 	proc := windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconGetRect")
 	if err := proc.Find(); err != nil {
@@ -389,7 +410,7 @@ func p0p1AssertIconRegistration(t *testing.T, f *consoleTestLauncher) {
 			if uint32(hresult) == 1 {
 				t.Log("S_FALSE is successful registration evidence; expand overflow for actual icon/tooltip screenshots, do not capture this indicator rectangle as the icon")
 			}
-			t.Logf("Shell_NotifyIconGetRect HRESULT(raw)=%#x DWORD=%#08x identifier.Size=%d actualSize=%d HWND=%#x ID=100 RECT=%+v lastError=%v (registration only; no pixel/tooltip claim)", hresult, uint32(hresult), identifier.Size, unsafe.Sizeof(identifier), identifier.Wnd, rect, lastError)
+			t.Logf("Shell_NotifyIconGetRect HRESULT(raw)=%#x DWORD=%#08x identifier.Size=%d actualSize=%d HWND=%#x ID=%d RECT=%+v lastError=%v (registration only; no pixel/tooltip claim)", hresult, uint32(hresult), identifier.Size, unsafe.Sizeof(identifier), identifier.Wnd, identifier.ID, rect, lastError)
 			return
 		}
 		select {
@@ -406,13 +427,26 @@ func p0p1AssertIconRegistration(t *testing.T, f *consoleTestLauncher) {
 	}
 }
 
-func p0p1AwaitSettings(t *testing.T, f *consoleTestLauncher, autoStart, closeToTray bool) {
+func p0p1AwaitSettings(t *testing.T, f *launcherTestFixture, autoStart, silentStart bool) {
 	t.Helper()
-	consoleEventually(t, 5*time.Second, "HTTP state and persisted runtime settings", func() bool {
+	want := fmt.Sprintf("/api/settings, /api/state and persisted settings (autoStart=%t silentStart=%t)", autoStart, silentStart)
+	trayTestEventually(t, 5*time.Second, want, func() bool {
+		resp, err := f.client.Get(f.url + "/api/settings")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		// Pointer fields distinguish an explicit false from a missing/null setting.
+		var live RuntimeSettingsPatch
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&live) != nil ||
+			live.AutoStart == nil || *live.AutoStart != autoStart ||
+			live.SilentStart == nil || *live.SilentStart != silentStart {
+			return false
+		}
 		state := f.state()
 		saved, err := LoadSettings(filepath.Join(f.dir, "launcher.json"))
-		return err == nil && state.Version == AppVersion && state.AutoStart == autoStart && state.CloseToTray == closeToTray &&
-			saved.AutoStart == autoStart && saved.CloseToTray == closeToTray
+		return err == nil && state.Version == AppVersion && state.AutoStart == autoStart && state.SilentStart == silentStart &&
+			saved.AutoStart == autoStart && saved.SilentStart == silentStart
 	})
 }
 
@@ -438,6 +472,28 @@ func TestP0P1IsolatedLauncherSafety(t *testing.T) {
 	t.Logf("positive isolated binary evidence: target=%s namespace=%s private Run=%s", exe, instanceNamespace, autoRunKey)
 }
 
+func TestP0P1IsolatedLauncherTrayAndLogs(t *testing.T) {
+	f := startIsolatedTestLauncher(t, true)
+	p0p1AssertIconRegistration(t, f)
+	p0p1AssertMenu(t, f)
+	f.assertNoConsoleHelper(t)
+	f.request(t, http.MethodPut, "/api/settings", `{"silentStart":true}`)
+	p0p1AwaitSettings(t, f, false, true)
+	f.request(t, http.MethodGet, "/", "")
+	f.client.CloseIdleConnections()
+	p0p1TrayWindow(t, f)
+	logs, err := filepath.Glob(filepath.Join(f.dir, "logs", "launcher-*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected one durable launcher log, got %d: %v", len(logs), err)
+	}
+	content, err := os.ReadFile(logs[0])
+	if err != nil || !strings.Contains(string(content), "launcher "+AppVersion+" start") {
+		t.Fatalf("missing launcher session start record: %v", err)
+	}
+	p0p1Command(t, f, trayCommandQuit)
+	f.waitExit(t)
+}
+
 func TestP0P1TrayRuntimeSettings(t *testing.T) {
 	p0p1RequireIsolatedLauncher(t)
 	before, err := readAutoStartRegistration()
@@ -452,65 +508,25 @@ func TestP0P1TrayRuntimeSettings(t *testing.T) {
 	if err := setAutoStart(false); err != nil {
 		t.Fatal(err)
 	}
-	f := p0p1StartConsoleTestLauncher(t, true)
+	f := startIsolatedTestLauncher(t, true)
 	p0p1AssertIconRegistration(t, f)
-	items := p0p1AssertMenu(t, f, false, true)
-	p0p1Command(t, f, items[0].ID)
-	hwnd := f.window(t) // Unique fixture PID title, one owned helper, classic conhost only.
-	helper := consoleChildren(f.cmd.Process.Pid, f.exe)[0]
-	consolePost(t, hwnd, 0x0112, 0xf060)
-	consoleEventually(t, 5*time.Second, "show then close while retaining launcher", func() bool { return !processExists(helper) })
-	if f.state().Version != AppVersion || !processExists(f.cmd.Process.Pid) {
-		t.Fatal("closeToTray=true closed the launcher instead of its disposable viewer")
+	p0p1AwaitSettings(t, f, false, false)
+	p0p1AssertMenu(t, f)
+	f.assertNoConsoleHelper(t)
+
+	for _, enabled := range []bool{true, false, true, false} {
+		f.request(t, http.MethodPut, "/api/settings", fmt.Sprintf(`{"autoStart":%t}`, enabled))
+		p0p1AwaitSettings(t, f, enabled, false)
+		p0p1AssertRegistration(t, f.exe, enabled)
 	}
-
-	f.request(t, http.MethodPut, "/api/settings", "{\"closeToTray\":false}")
-	p0p1AwaitSettings(t, f, false, false)
-	items = p0p1AssertMenu(t, f, false, false)
-	p0p1Command(t, f, items[7].ID)
+	f.request(t, http.MethodPut, "/api/settings", `{"silentStart":true}`)
 	p0p1AwaitSettings(t, f, false, true)
-	items = p0p1AssertMenu(t, f, false, true)
-	p0p1Command(t, f, items[7].ID)
+	p0p1AssertMenu(t, f)
+	f.request(t, http.MethodPut, "/api/settings", `{"silentStart":false}`)
 	p0p1AwaitSettings(t, f, false, false)
-	p0p1AssertMenu(t, f, false, false)
-
-	f.request(t, http.MethodPut, "/api/settings", "{\"autoStart\":true}")
-	p0p1AwaitSettings(t, f, true, false)
-	p0p1AssertRegistration(t, f.exe, true)
-	items = p0p1AssertMenu(t, f, true, false)
-	p0p1Command(t, f, items[6].ID)
-	p0p1AwaitSettings(t, f, false, false)
-	p0p1AssertRegistration(t, f.exe, false)
-	items = p0p1AssertMenu(t, f, false, false)
-	p0p1Command(t, f, items[6].ID)
-	p0p1AwaitSettings(t, f, true, false)
-	p0p1AssertRegistration(t, f.exe, true)
-	p0p1AssertMenu(t, f, true, false)
-	f.request(t, http.MethodPut, "/api/settings", "{\"autoStart\":false}")
-	p0p1AwaitSettings(t, f, false, false)
-	p0p1AssertRegistration(t, f.exe, false)
-	items = p0p1AssertMenu(t, f, false, false)
-	f.request(t, http.MethodPut, "/api/settings", "{\"silentStart\":true}")
-	p0p1AwaitSettings(t, f, false, false)
-	consoleEventually(t, 5*time.Second, "web silentStart persisted and native tray checked", func() bool {
-		saved, err := LoadSettings(filepath.Join(f.dir, "launcher.json"))
-		menu := p0p1OpenMenu(t, f)
-		defer p0p1CloseMenu(t, f, menu)
-		return err == nil && saved.SilentStart && p0p1MenuState(menu.handle, 8)&8 != 0
-	})
-	p0p1Command(t, f, items[8].ID)
-	consoleEventually(t, 5*time.Second, "tray silentStart persisted and unchecked", func() bool {
-		saved, err := LoadSettings(filepath.Join(f.dir, "launcher.json"))
-		menu := p0p1OpenMenu(t, f)
-		defer p0p1CloseMenu(t, f, menu)
-		return err == nil && !saved.SilentStart && !f.state().SilentStart && p0p1MenuState(menu.handle, 8)&8 == 0
-	})
-
-	p0p1Command(t, f, items[0].ID)
-	hwnd = f.window(t)
-	consolePost(t, hwnd, 0x0112, 0xf060)
+	p0p1Command(t, f, trayCommandQuit)
 	f.waitExit(t)
-	t.Log("show, both HTTP/menu settings directions, persisted snapshots, private Run toggles and close=false exit verified")
+	t.Log("five native actions, live and persisted settings, private Run toggles and tray Quit verified")
 }
 
 func p0p1BrowserEnvironment(original []string, recorderDir, output string) []string {
@@ -526,19 +542,10 @@ func p0p1BrowserEnvironment(original []string, recorderDir, output string) []str
 	return append(result, "PATH="+recorderDir+string(os.PathListSeparator)+os.Getenv("PATH"), "MIHOMOLITE_NO_PAUSE=1", p0p1BrowserMarker+"="+instanceNamespace, p0p1BrowserOutput+"="+output)
 }
 
-// Independent browser fixture: unlike startConsoleTestLauncher it deliberately
-// omits MIHOMOLITE_NO_BROWSER and intercepts rundll32 through a private PATH.
-func p0p1StartBrowserFixture(t *testing.T, silent bool) (*consoleTestLauncher, string) {
+// Intercept URL dispatch with a recorder under the fixture's private PATH.
+func p0p1StartBrowserFixture(t *testing.T, cliSilent, rememberedSilent bool) (*launcherTestFixture, string) {
 	t.Helper()
-	exe := p0p1RequireIsolatedLauncher(t)
-	mutex, err := windows.OpenMutex(windows.SYNCHRONIZE, false, instanceObjectName("SingleInstance"))
-	if err == nil {
-		windows.CloseHandle(mutex)
-		t.Skip("this isolated namespace already has an instance; will not disturb it")
-	}
-	if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-		t.Fatalf("cannot positively rule out an existing isolated mutex: %v", err)
-	}
+	p0p1RequireIsolatedLauncher(t)
 	runner, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -552,50 +559,7 @@ func p0p1StartBrowserFixture(t *testing.T, silent bool) (*consoleTestLauncher, s
 		t.Fatal(err)
 	}
 	output := filepath.Join(recorderDir, "browser-calls.jsonl")
-	dir := t.TempDir()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := listener.Addr().String()
-	listener.Close()
-	settings, _ := json.Marshal(Settings{Listen: listen, CloseToTray: true})
-	if err := os.WriteFile(filepath.Join(dir, "launcher.json"), settings, 0600); err != nil {
-		t.Fatal(err)
-	}
-	args := []string{"--dir", dir}
-	if silent {
-		args = append(args, "--silent")
-	}
-	cmd := exec.Command(exe, args...)
-	cmd.Dir = dir
-	cmd.Env = p0p1BrowserEnvironment(os.Environ(), recorderDir, output)
-	cmd.SysProcAttr = hiddenProcessAttrs()
-	f := &consoleTestLauncher{cmd: cmd, done: make(chan struct{}), url: "http://" + listen, dir: dir, exe: exe, client: &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: time.Second}}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() { f.waitErr = cmd.Wait(); close(f.done) }()
-	t.Cleanup(func() {
-		select {
-		case <-f.done:
-			return
-		default:
-		}
-		if hwnd := consoleTrayFor(cmd.Process.Pid); hwnd != 0 && p0p1WindowPID(hwnd) == uint32(cmd.Process.Pid) {
-			user32.NewProc("PostMessageW").Call(hwnd, 0x0111, uintptr(trayCommandQuit), 0)
-		}
-		select {
-		case <-f.done:
-		case <-time.After(10 * time.Second):
-			cmd.Process.Kill() // The exec.Cmd retains the handle to this owned fixture only.
-			<-f.done
-		}
-	})
-	consoleEventually(t, 10*time.Second, "isolated browser fixture HTTP and tray", func() bool {
-		return f.state().Version == AppVersion && consoleTrayFor(cmd.Process.Pid) != 0
-	})
-	return f, output
+	return startLauncherFixture(t, cliSilent, rememberedSilent, p0p1BrowserEnvironment(os.Environ(), recorderDir, output)), output
 }
 
 func p0p1BrowserCalls(output string) ([]p0p1BrowserCall, error) {
@@ -620,23 +584,21 @@ func p0p1BrowserCalls(output string) ([]p0p1BrowserCall, error) {
 	return result, nil
 }
 
-func p0p1AssertQuiet(t *testing.T, f *consoleTestLauncher, output string) {
+func p0p1AssertQuiet(t *testing.T, f *launcherTestFixture, output string, alreadyOpened int) {
 	t.Helper()
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if len(consoleChildren(f.cmd.Process.Pid, f.exe)) != 0 || consoleWindowFor(f.cmd.Process.Pid) != 0 {
-			t.Fatal("silent launch or duplicate opened a console helper/window")
-		}
+		f.assertNoConsoleHelper(t)
 		calls, err := p0p1BrowserCalls(output)
-		if err != nil || len(calls) != 0 {
-			t.Fatalf("silent launch or duplicate invoked the browser recorder: %+v %v", calls, err)
+		if err != nil || len(calls) != alreadyOpened {
+			t.Fatalf("unexpected browser recorder call count %d, want %d: %v", len(calls), alreadyOpened, err)
 		}
 		select {
 		case <-f.done:
-			t.Fatal("silent fixture unexpectedly exited")
+			t.Fatal("fixture unexpectedly exited")
 		case <-timer.C:
 			return
 		case <-ticker.C:
@@ -644,41 +606,58 @@ func p0p1AssertQuiet(t *testing.T, f *consoleTestLauncher, output string) {
 	}
 }
 
+func p0p1AssertBrowserOpen(t *testing.T, f *launcherTestFixture, output string) {
+	t.Helper()
+	var calls []p0p1BrowserCall
+	trayTestEventually(t, 5*time.Second, "browser recorder invocation", func() bool {
+		var err error
+		calls, err = p0p1BrowserCalls(output)
+		return err == nil && len(calls) > 0
+	})
+	if len(calls) != 1 || calls[0].ParentPID != f.cmd.Process.Pid || len(calls[0].Args) != 2 || calls[0].Args[0] != "url.dll,FileProtocolHandler" || calls[0].Args[1] != f.url+"/" || !strings.EqualFold(filepath.Base(calls[0].Executable), "rundll32.exe") {
+		t.Fatalf("browser dispatch did not come from the running fixture with its actual management URL: %+v", calls)
+	}
+	p0p1AssertQuiet(t, f, output, 1)
+}
+
+func p0p1DuplicateLaunch(t *testing.T, f *launcherTestFixture, silent bool) {
+	t.Helper()
+	args := []string{"--dir", f.dir}
+	if silent {
+		args = append(args, "--silent")
+	}
+	second := exec.Command(f.exe, args...)
+	second.Dir, second.Env, second.SysProcAttr = f.dir, f.cmd.Env, hiddenProcessAttrs()
+	if err := second.Run(); err != nil {
+		t.Fatalf("owned duplicate launch: %v", err)
+	}
+}
+
 func TestP0P1BrowserAndSilentStartup(t *testing.T) {
 	p0p1RequireIsolatedLauncher(t)
-	t.Run("normal-start-positive-browser-recorder", func(t *testing.T) {
-		f, output := p0p1StartBrowserFixture(t, false)
-		consoleEventually(t, 5*time.Second, "normal-start console helper", func() bool {
-			return len(consoleChildren(f.cmd.Process.Pid, f.exe)) == 1 && consoleWindowFor(f.cmd.Process.Pid) != 0
-		})
-		var calls []p0p1BrowserCall
-		consoleEventually(t, 5*time.Second, "positive browser recorder invocation", func() bool {
-			var err error
-			calls, err = p0p1BrowserCalls(output)
-			return err == nil && len(calls) > 0
-		})
-		if len(calls) != 1 || calls[0].ParentPID != f.cmd.Process.Pid || len(calls[0].Args) != 2 || calls[0].Args[0] != "url.dll,FileProtocolHandler" || calls[0].Args[1] != f.url+"/" || !strings.EqualFold(filepath.Base(calls[0].Executable), "rundll32.exe") {
-			t.Fatalf("positive startup browser record is not the owned expected call: %+v", calls)
-		}
-		p0p1AssertIconRegistration(t, f)
+	t.Run("normal-opens-management-page-without-helper", func(t *testing.T) {
+		f, output := p0p1StartBrowserFixture(t, false, false)
+		p0p1AssertBrowserOpen(t, f, output)
 		p0p1Command(t, f, trayCommandQuit)
 		f.waitExit(t)
-		t.Logf("normal startup browser attempt positively intercepted: %+v", calls[0])
 	})
-	t.Run("silent-and-duplicate-stay-quiet", func(t *testing.T) {
-		f, output := p0p1StartBrowserFixture(t, true)
-		p0p1AssertIconRegistration(t, f)
-		p0p1AssertQuiet(t, f, output)
-		second := exec.Command(f.exe, "--dir", f.dir, "--silent")
-		second.Dir = f.dir
-		second.Env = append([]string(nil), f.cmd.Env...)
-		second.SysProcAttr = hiddenProcessAttrs()
-		if err := second.Run(); err != nil {
-			t.Fatalf("owned duplicate silent launch: %v", err)
-		}
-		p0p1AssertQuiet(t, f, output)
+	t.Run("silent-duplicate-then-explicit-reopen", func(t *testing.T) {
+		f, output := p0p1StartBrowserFixture(t, true, false)
+		p0p1AssertQuiet(t, f, output, 0)
+		p0p1DuplicateLaunch(t, f, true)
+		p0p1AssertQuiet(t, f, output, 0)
+		p0p1DuplicateLaunch(t, f, false)
+		p0p1AssertBrowserOpen(t, f, output)
 		p0p1Command(t, f, trayCommandQuit)
 		f.waitExit(t)
-		t.Log("silent initial and duplicate launches had no console/helper or browser recorder calls over both observation windows")
+	})
+	t.Run("remembered-preference-only-suppresses-initial-open", func(t *testing.T) {
+		f, output := p0p1StartBrowserFixture(t, false, true)
+		p0p1AwaitSettings(t, f, false, true)
+		p0p1AssertQuiet(t, f, output, 0)
+		p0p1DuplicateLaunch(t, f, false)
+		p0p1AssertBrowserOpen(t, f, output)
+		p0p1Command(t, f, trayCommandQuit)
+		f.waitExit(t)
 	})
 }

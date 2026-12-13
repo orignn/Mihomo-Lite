@@ -115,6 +115,8 @@ class Page {
   }
 
   async click(selector, text, card) {
+    if (selector.includes('[data-view=') && await this.eval(() => !document.querySelector('#mainTabs').getClientRects().length)) await this.click('#pagePickerToggle', null, null);
+    if (selector === '#edit' && !await this.eval(() => document.querySelector('#profileTools').open)) await this.click('#profileTools > summary', null, null);
     const point = await eventually(() => this.eval((selector, text, card) => {
       const scope = card === null ? document : [...document.querySelectorAll('.profile-card')].find(el =>
         el.querySelector('.profile-name')?.firstChild?.textContent.trim() === card);
@@ -164,6 +166,14 @@ class Page {
     await this.waitVisible('#draftDecision[open]');
     await this.click('#draft' + choice);
     if (choice !== 'Save') await this.waitHidden('#draftDecision[open]');
+  }
+
+  async confirmBackup(title, message, choice) {
+    await this.waitVisible('#uiDialog[open]');
+    assert.equal(await this.text('#uiDialogTitle'), title);
+    assert.match(await this.text('#uiDialogMessage'), message);
+    await this.click('#uiDialog[open] #uiDialogActions button', choice);
+    await this.waitHidden('#uiDialog[open]');
   }
 }
 
@@ -230,12 +240,10 @@ async function attachPage(cdp, fixture) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const page = new Page(cdp, sessionId);
-  const dialogs = [];
   cdp.handlers.set('Page.javascriptDialogOpening', async ({ params }) => {
     // A reload is deliberately allowed after the browser's beforeunload prompt.
-    const expected = params.type === 'beforeunload' || (params.type === 'confirm' && /备份|还原|恢复/.test(params.message));
+    const expected = params.type === 'beforeunload';
     if (!expected) results.failures.push('Unexpected browser dialog: ' + params.type);
-    dialogs.push(params.type);
     await page.send('Page.handleJavaScriptDialog', { accept: expected });
   });
   cdp.handlers.set('Runtime.exceptionThrown', ({ params }) => {
@@ -261,16 +269,17 @@ async function attachPage(cdp, fixture) {
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 950, deviceScaleFactor: 1, mobile: false });
   const navigation = await page.send('Page.navigate', { url: fixture.url + '/' });
   assert.ok(!navigation.errorText, navigation.errorText);
-  return { page, dialogs };
+  return page;
 }
 
-async function ready(page, fixture) {
+async function ready(page, fixture, view = 'connectionView') {
   await eventually(async () => await page.text('#version') === 'v' + fixture.version, 'embedded page version');
   await eventually(async () => (await page.text('#profileList')).includes(fixture.profiles[0].name), 'loaded synthetic profiles');
-  await page.waitVisible('#connectionView');
+  await page.waitVisible('#' + view);
+  assert.equal(await page.eval(() => location.hash), '#' + view, 'hash matches the displayed management view');
 }
 
-async function reload(page, fixture) {
+async function reload(page, fixture, view) {
   const oldTimeOrigin = await page.eval(() => performance.timeOrigin);
   await page.send('Page.reload', { ignoreCache: true });
   await eventually(async () => {
@@ -281,7 +290,7 @@ async function reload(page, fixture) {
       return false;
     }
   }, 'a fresh page after reload');
-  await ready(page, fixture);
+  await ready(page, fixture, view);
 }
 
 async function smokeRules(page, cdp, api, fixture) {
@@ -318,7 +327,8 @@ async function smokeRules(page, cdp, api, fixture) {
 
   await page.click(connectionTab);
   await page.chooseDraft('Keep');
-  await reload(page, fixture);
+  await page.waitVisible('#connectionView');
+  await reload(page, fixture, 'connectionView');
   await page.click('#draftList button', '恢复规则草稿');
   await assertDraft();
   assert.deepEqual((await api('/api/rules')).rules, [fixture.rule]);
@@ -334,10 +344,10 @@ async function smokeRules(page, cdp, api, fixture) {
     el.firstChild?.textContent === queued).length, queued);
   assert.equal(await duplicates(), 2);
   assert.deepEqual((await api('/api/rules')).rules, [fixture.rule]);
-  await reload(page, fixture);
-  await page.click('#draftList button', '恢复规则草稿');
-  await eventually(async () => await duplicates() === 2, 'failed rule save to recover after reload');
-  record('Rejected rules save does not replace saved rules and its draft recovers after reload');
+  await reload(page, fixture, 'rulesView');
+  await eventually(async () => await duplicates() === 2, 'failed rule save to recover on the retained Rules view');
+  await page.waitVisible('#rulesDraftBanner');
+  record('Rejected rules save does not replace saved rules; reloading the Rules view recovers its draft');
 
   await page.click(connectionTab);
   await page.chooseDraft('Discard');
@@ -361,7 +371,8 @@ async function smokeRules(page, cdp, api, fixture) {
   await page.fill('#ruleValue', later);
   await page.click(connectionTab);
   await page.chooseDraft('Keep');
-  await reload(page, fixture);
+  await page.waitVisible('#connectionView');
+  await reload(page, fixture, 'connectionView');
 
   await page.click('#draftList button', '恢复规则表单草稿 1');
   await page.chooseDraft('Keep');
@@ -426,7 +437,7 @@ async function smokeYAML(page, cdp, api, fixture) {
   await checkEditor(beta.yaml);
   await page.fill('#config', betaDraft);
   await switchTo(alpha, true);
-  await reload(page, fixture);
+  await reload(page, fixture, 'connectionView');
   await page.click('#draftList button', yamlRestoreButton(alpha));
   await checkEditor(alphaDraft);
   assert.ok((await page.text('#draftList')).includes(yamlRestoreButton(beta)));
@@ -441,7 +452,7 @@ async function smokeYAML(page, cdp, api, fixture) {
   await page.chooseDraft('Cancel');
   await checkEditor(invalid);
   await waitConfig(api, alpha);
-  await reload(page, fixture);
+  await reload(page, fixture, 'connectionView');
   await page.click('#draftList button', yamlRestoreButton(alpha));
   await checkEditor(invalid);
   record('Rejected YAML save keeps the editor, persisted YAML, selection, and recoverable draft');
@@ -465,12 +476,13 @@ async function smokeYAML(page, cdp, api, fixture) {
   return { corrected, betaDraft };
 }
 
-async function smokeBackup(page, cdp, dialogs, api, fixture, saved) {
+async function smokeBackup(page, cdp, api, fixture, saved) {
   const [alpha, beta] = fixture.profiles;
   await page.click(maintenanceTab);
   await page.waitVisible('#maintenanceView');
   const checkpoint = cdp.events.length;
   await page.click('#exportBackup');
+  await page.confirmBackup('导出完整备份', /密钥.*不会加密/, '导出备份');
   await cdp.waitResponse(checkpoint, 'GET', '/api/backup', 200);
   const download = await cdp.waitEvent(checkpoint, 'Browser.downloadWillBegin');
   assert.match(download.suggestedFilename, /\.json$/i);
@@ -489,12 +501,11 @@ async function smokeBackup(page, cdp, dialogs, api, fixture, saved) {
 
   const importFile = async (filename, expectedStatus) => {
     const checkpoint = cdp.events.length;
-    const before = dialogs.length;
     await page.click('#importBackup');
     const chooser = await cdp.waitEvent(checkpoint, 'Page.fileChooserOpened');
     await page.send('DOM.setFileInputFiles', { files: [filename], backendNodeId: chooser.backendNodeId });
+    await page.confirmBackup('从备份还原', /替换所有已保存的配置和自定义规则/, '还原备份');
     await cdp.waitResponse(checkpoint, 'POST', '/api/backup', expectedStatus);
-    assert.equal(dialogs.slice(before).filter(kind => kind === 'confirm').length, 1, 'backup replacement confirmation');
   };
 
   await page.click(connectionTab);
@@ -570,8 +581,7 @@ async function main() {
   let page;
   try {
     cdp = await openCDP(profile);
-    const attached = await attachPage(cdp, fixture);
-    page = attached.page;
+    page = await attachPage(cdp, fixture);
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: path.resolve('downloads'), eventsEnabled: true });
     await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
     await ready(page, fixture);
@@ -579,7 +589,7 @@ async function main() {
     record('Installed Edge renders the actual embedded console served by Application.Routes');
     await smokeRules(page, cdp, api, fixture);
     const saved = await smokeYAML(page, cdp, api, fixture);
-    await smokeBackup(page, cdp, attached.dialogs, api, fixture, saved);
+    await smokeBackup(page, cdp, api, fixture, saved);
     assert.deepEqual(results.failures, [], 'unexpected browser exceptions, dialogs, or traffic');
   } catch (error) {
     results.failures.push((browserError || error).message);

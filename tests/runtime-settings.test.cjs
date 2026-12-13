@@ -8,11 +8,11 @@ const vm = require('node:vm');
 
 // Evaluate only the actual settings functions and checkbox handlers. Exclude
 // startup/polling calls, and provide no fetch, browser, process, or real API.
-const indexPath = path.join(__dirname, '..', 'cmd', 'mihomolite', 'index.go');
+const indexPath = path.join(__dirname, '..', 'cmd', 'mihomolite', 'single-file.html');
 const lines = fs.readFileSync(indexPath, 'utf8').split(/\r?\n/);
 const start = lines.findIndex(line => line.startsWith('let settingsBusy='));
-const end = lines.findIndex((line, index) => index > start && line.startsWith('loadSettings();setInterval(loadSettings,'));
-assert.ok(start >= 0 && end > start, 'Cannot locate runtime settings JavaScript in index.go');
+const end = lines.findIndex((line, index) => index > start && line.startsWith('function startManagementPage()'));
+assert.ok(start >= 0 && end > start, 'Cannot locate runtime settings JavaScript in single-file.html');
 const settingsSource = lines.slice(start, end).join('\n');
 
 function deferred() {
@@ -21,10 +21,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness(apiHandler, initial = { autoStart: false, closeToTray: true }) {
+function harness(apiHandler, initial = { autoStart: false, silentStart: false }) {
   const controls = {
     autoStart: { checked: false, disabled: false },
-    closeToTray: { checked: false, disabled: false },
     silentStart: { checked: false, disabled: false },
   };
   for (const field of ['proxy', 'backend', 'panel', 'web']) {
@@ -38,6 +37,7 @@ function harness(apiHandler, initial = { autoStart: false, closeToTray: true }) 
   const calls = [];
   const toasts = [];
   const context = vm.createContext({
+    document: { hidden:false }, activeView: 'settingsView',
     $: id => {
       assert.ok(Object.hasOwn(controls, id), 'Unexpected DOM access: ' + id);
       return controls[id];
@@ -62,16 +62,14 @@ function harness(apiHandler, initial = { autoStart: false, closeToTray: true }) 
   assert.equal(typeof context.loadSettings, 'function');
   assert.equal(typeof context.saveRuntimeSettings, 'function');
   assert.equal(typeof controls.autoStart.onchange, 'function');
-  assert.equal(typeof controls.closeToTray.onchange, 'function');
   assert.equal(typeof controls.silentStart.onchange, 'function');
   context.applySettings({ ...initial });
   return { controls, calls, toasts, context };
 }
 
 const changes = [
-  { field: 'autoStart', initial: { autoStart: false, closeToTray: true }, target: true },
-  { field: 'closeToTray', initial: { autoStart: false, closeToTray: true, silentStart: false }, target: false },
-  { field: 'silentStart', initial: { autoStart: false, closeToTray: true, silentStart: false }, target: true },
+  { field: 'autoStart', initial: { autoStart: false, silentStart: false }, target: true },
+  { field: 'silentStart', initial: { autoStart: false, silentStart: false }, target: true },
 ];
 
 for (const change of changes) {
@@ -87,10 +85,7 @@ for (const change of changes) {
       { method: 'GET', patch: undefined },
     ]);
     assert.equal(h.controls.autoStart.checked, change.initial.autoStart);
-    assert.equal(h.controls.closeToTray.checked, change.initial.closeToTray);
     assert.equal(h.controls.autoStart.disabled, false);
-    assert.equal(h.controls.closeToTray.disabled, false);
-  assert.equal(h.controls.silentStart.disabled, false);
     assert.equal(h.controls.silentStart.checked, change.initial.silentStart ?? false);
     assert.equal(h.controls.silentStart.disabled, false);
     assert.deepEqual(h.toasts, ['injected save failure']);
@@ -113,7 +108,6 @@ for (const change of changes) {
     oldRead.resolve({ ...change.initial });
     await pendingRead;
     assert.equal(h.controls.autoStart.checked, saved.autoStart);
-    assert.equal(h.controls.closeToTray.checked, saved.closeToTray);
     assert.equal(h.controls.silentStart.checked, saved.silentStart ?? false);
     assert.deepEqual(h.calls.map(request => request.method), ['GET', 'PUT', 'GET']);
     assert.deepEqual(h.calls.find(request => request.method === 'PUT').patch, { [change.field]: change.target });
@@ -122,40 +116,39 @@ for (const change of changes) {
 
 test('busy settings suppress duplicate PUTs and concurrent polling', { timeout: 2000 }, async () => {
   const pendingSave = deferred();
-  const saved = { autoStart: false, closeToTray: false };
+  const saved = { autoStart: false, silentStart: true };
   const h = harness(request => request.method === 'PUT' ? pendingSave.promise : Promise.resolve({ ...saved }));
 
-  h.controls.closeToTray.checked = false;
-  const firstSave = h.controls.closeToTray.onchange();
+  h.controls.silentStart.checked = true;
+  const firstSave = h.controls.silentStart.onchange();
   assert.equal(h.controls.autoStart.disabled, true);
-  assert.equal(h.controls.closeToTray.disabled, true);
   assert.equal(h.controls.silentStart.disabled, true);
 
   // Exercise the real callbacks even though disabled controls cannot be clicked
   // normally: a queued or programmatic change must not emit a second request.
   h.controls.autoStart.checked = true;
   await h.controls.autoStart.onchange();
-  await h.controls.closeToTray.onchange();
+  await h.controls.silentStart.onchange();
   await h.context.loadSettings();
-  assert.deepEqual(h.calls, [{ method: 'PUT', patch: { closeToTray: false } }]);
+  assert.deepEqual(h.calls, [{ method: 'PUT', patch: { silentStart: true } }]);
   assert.equal(h.controls.autoStart.disabled, true);
-  assert.equal(h.controls.closeToTray.disabled, true);
+  assert.equal(h.controls.silentStart.disabled, true);
 
   pendingSave.resolve({ ...saved });
   await firstSave;
   assert.deepEqual(h.calls.map(request => request.method), ['PUT', 'GET']);
   assert.equal(h.controls.autoStart.checked, false);
-  assert.equal(h.controls.closeToTray.checked, false);
+  assert.equal(h.controls.silentStart.checked, true);
   assert.equal(h.controls.autoStart.disabled, false);
-  assert.equal(h.controls.closeToTray.disabled, false);
+  assert.equal(h.controls.silentStart.disabled, false);
   assert.equal(h.toasts.length, 1);
 });
 
 test('newer overlapping GET takes precedence over an older poll', { timeout: 2000 }, async () => {
   const oldRead = deferred();
   const newRead = deferred();
-  const initial = { autoStart: true, closeToTray: true };
-  const fresh = { autoStart: false, closeToTray: false };
+  const initial = { autoStart: true, silentStart: true };
+  const fresh = { autoStart: false, silentStart: false };
   let reads = 0;
   const h = harness(request => {
     assert.equal(request.method, 'GET');
@@ -167,19 +160,19 @@ test('newer overlapping GET takes precedence over an older poll', { timeout: 200
   newRead.resolve({ ...fresh });
   await secondPoll;
   assert.equal(h.controls.autoStart.checked, false);
-  assert.equal(h.controls.closeToTray.checked, false);
+  assert.equal(h.controls.silentStart.checked, false);
 
   oldRead.resolve({ ...initial });
   await firstPoll;
   assert.equal(h.controls.autoStart.checked, false);
-  assert.equal(h.controls.closeToTray.checked, false);
+  assert.equal(h.controls.silentStart.checked, false);
   assert.deepEqual(h.calls.map(request => request.method), ['GET', 'GET']);
 });
 
 test('real state render invalidates an older GET after a tray/SSE update', { timeout: 2000 }, async () => {
   const oldRead = deferred();
-  const initial = { autoStart: false, closeToTray: true };
-  const fresh = { autoStart: true, closeToTray: false };
+  const initial = { autoStart: false, silentStart: false };
+  const fresh = { autoStart: true, silentStart: true };
   const h = harness(request => {
     assert.equal(request.method, 'GET');
     return oldRead.promise;
@@ -187,33 +180,49 @@ test('real state render invalidates an older GET after a tray/SSE update', { tim
 
   // Exercise the actual render -> applySettings(..., true) connection rather
   // than assuming the state renderer passes the event-origin flag correctly.
-  const renderStart = lines.findIndex(line => line.startsWith('function render(s)'));
+  const renderStart = lines.findIndex(line => line.startsWith('function isTun('));
   const renderEnd = lines.findIndex((line, index) => index > renderStart && line.startsWith('async function api('));
-  assert.ok(renderStart >= 0 && renderEnd > renderStart, 'Cannot locate state render in index.go');
+  assert.ok(renderStart >= 0 && renderEnd > renderStart && lines.slice(renderStart, renderEnd).some(line => line.startsWith('function render(s)')), 'Cannot locate state render in single-file.html');
   const renderSource = lines.slice(renderStart, renderEnd).join('\n');
-  for (const match of renderSource.matchAll(/\$\('([^']+)'\)/g)) {
-    if (!Object.hasOwn(h.controls, match[1])) {
-      h.controls[match[1]] = { style: {}, disabled: false, textContent: '', className: '' };
+  const controlIDs = [
+    ...Array.from(renderSource.matchAll(/\$\('([^']+)'\)/g), match => match[1]),
+    // renderHomeContext assigns these text nodes through a list of ID/value pairs.
+    'connectionProfileLabel', 'connectionProfileName', 'selectedProfileName',
+  ];
+  for (const id of controlIDs) {
+    if (!Object.hasOwn(h.controls, id)) {
+      h.controls[id] = { style: {}, disabled: false, textContent: '', className: '' };
     }
   }
   h.context.state = {};
   h.context.busy = false;
+  Object.assign(h.context, {
+    serviceUnavailable: false, connectionActionBusy: false, connectionModeBusy: false,
+    tunStartupCancelBusy: false, tunCleanupRecheckBusy: false, tunSetupBusy: false,
+    tunSetupResult: '', renderServiceStatus() {},
+  });
+  const radioHelpersStart = lines.findIndex(line => line.startsWith('function getSegmentedValue('));
+  const radioHelpersEnd = lines.findIndex((line, index) => index > radioHelpersStart && line.startsWith('function applyTheme('));
+  assert.ok(radioHelpersStart >= 0 && radioHelpersEnd > radioHelpersStart);
+  const radios = ['system', 'tun'].map(value => ({ value, checked: false, disabled: true }));
+  h.controls.connectionMode = { setAttribute(name, value) { this[name] = value; }, querySelectorAll() { return radios; } };
+  vm.runInContext(lines.slice(radioHelpersStart, radioHelpersEnd).join('\n'), h.context);
   vm.runInContext(renderSource, h.context, { filename: indexPath, lineOffset: renderStart, timeout: 1000 });
 
   const pendingPoll = h.context.loadSettings();
   h.context.render({ ...fresh, busy: false, running: false, coreReady: true, panelReady: true });
   assert.equal(h.controls.autoStart.checked, true);
-  assert.equal(h.controls.closeToTray.checked, false);
+  assert.equal(h.controls.silentStart.checked, true);
 
   oldRead.resolve({ ...initial });
   await pendingPoll;
   assert.equal(h.controls.autoStart.checked, true);
-  assert.equal(h.controls.closeToTray.checked, false);
+  assert.equal(h.controls.silentStart.checked, true);
   assert.deepEqual(h.calls.map(request => request.method), ['GET']);
 });
 
 test('each checkbox sends only its target patch and preserves the other setting', { timeout: 2000 }, async () => {
-  const backend = { autoStart: false, closeToTray: true, silentStart: false };
+  const backend = { autoStart: false, silentStart: false };
   const h = harness(request => {
     if (request.method === 'PUT') Object.assign(backend, request.patch);
     return Promise.resolve({ ...backend });
@@ -221,22 +230,15 @@ test('each checkbox sends only its target patch and preserves the other setting'
 
   h.controls.autoStart.checked = true;
   await h.controls.autoStart.onchange();
-  assert.deepEqual(backend, { autoStart: true, closeToTray: true, silentStart: false });
-  assert.equal(h.controls.closeToTray.checked, true);
+  assert.deepEqual(backend, { autoStart: true, silentStart: false });
+  assert.equal(h.controls.silentStart.checked, false);
 
-  h.controls.closeToTray.checked = false;
-  await h.controls.closeToTray.onchange();
-  assert.deepEqual(backend, { autoStart: true, closeToTray: false, silentStart: false });
-  assert.equal(h.controls.autoStart.checked, true);
-  assert.equal(h.controls.closeToTray.checked, false);
   h.controls.silentStart.checked = true;
   await h.controls.silentStart.onchange();
-  assert.equal(backend.silentStart, true);
+  assert.deepEqual(backend, { autoStart: true, silentStart: true });
   assert.equal(h.controls.autoStart.checked, true);
-  assert.equal(h.controls.closeToTray.checked, false);
   assert.deepEqual(h.calls.filter(request => request.method === 'PUT').map(request => request.patch), [
     { autoStart: true },
-    { closeToTray: false },
     { silentStart: true },
   ]);
 });
@@ -249,7 +251,7 @@ function editPort(h, field, mode, port = '') {
 }
 
 test('port form sends only structured ports and explicitly reports restart semantics', async()=>{
- const initial={autoStart:false,closeToTray:true,ports:autoPorts(),activePorts:autoPorts(),portsRestartRequired:false};
+ const initial={autoStart:false,silentStart:false,ports:autoPorts(),activePorts:autoPorts(),portsRestartRequired:false};
  const saved={...initial,ports:fixedPorts(),portsRestartRequired:true};
  const h=harness(request=>Promise.resolve(request.method==='PUT'?saved:saved),initial);
  for(const [field,option] of Object.entries(saved.ports))editPort(h,field,option.mode,option.port);
@@ -295,6 +297,44 @@ test('automatic mode disables ignored input and persists zero rather than stale 
  const h=harness(request=>{if(request.method==='PUT')patch=request.patch;return Promise.resolve({...initial,ports:patch?.ports||initial.ports})},initial);
  editPort(h,'proxy','auto','65536');assert.equal(h.controls.proxyPort.disabled,true);
  await h.controls.savePortSettings.onclick();assert.deepEqual(patch.ports.proxy,{mode:'auto',port:0});
+});
+
+test('OPT032 delayed first response cannot turn three untouched fixed ports into auto',async()=>{
+ const first=deferred(),initial={ports:fixedPorts()};let reads=0,settings=initial;
+ const h=harness(request=>{
+  if(request.method==='PUT'){settings={ports:request.patch.ports};return settings;}
+  return reads++===0?first.promise:settings;
+ },{});
+ const pending=h.context.loadSettings();
+ const initiallyDisabled=Object.keys(initial.ports).every(field=>h.controls[field+'PortMode'].disabled&&h.controls[field+'Port'].disabled);
+ assert.equal(h.controls.savePortSettings.disabled,initiallyDisabled);
+ if(!initiallyDisabled)editPort(h,'proxy','fixed',25000);
+ first.resolve(initial);await pending;
+ editPort(h,'proxy','fixed',25000);
+ await h.controls.savePortSettings.onclick();
+ assert.deepEqual(settings.ports,{...initial.ports,proxy:{mode:'fixed',port:25000}});
+});
+
+test('OPT032 failed or incomplete initial snapshots block saving defaults until a valid retry',async()=>{
+ let reads=0;const initial={ports:fixedPorts()};
+ const h=harness(request=>{
+  if(request.method==='PUT')return {ports:request.patch.ports};
+  if(++reads===1)throw new Error('synthetic read failed');
+  if(reads===2)return {ports:{proxy:initial.ports.proxy}};
+  return initial;
+ },{});
+ await h.context.loadSettings();
+ await h.controls.savePortSettings.onclick();
+ assert.equal(h.calls.filter(r=>r.method==='PUT').length,0,'default ports cannot be written after failed first GET');
+ assert.equal(h.controls.savePortSettings.disabled,true);
+ await h.context.loadSettings();
+ assert.equal(h.controls.proxyPortMode.disabled,true,'a partial result is not a complete snapshot');
+ await h.controls.savePortSettings.onclick();
+ assert.equal(h.calls.filter(r=>r.method==='PUT').length,0);
+ await h.context.loadSettings();
+ assert.equal(h.controls.proxyPortMode.disabled,false);assert.equal(h.controls.savePortSettings.disabled,false);
+ editPort(h,'proxy','fixed',25000);await h.controls.savePortSettings.onclick();
+ assert.deepEqual(h.calls.find(r=>r.method==='PUT').patch.ports,{...initial.ports,proxy:{mode:'fixed',port:25000}});
 });
 
 test('pending port save locks fields and supersedes a stale GET',async()=>{

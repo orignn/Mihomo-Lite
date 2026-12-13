@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -22,18 +23,20 @@ import (
 )
 
 const (
-	maxBackupJSONBytes      = 64 << 20
-	maxBackupProfiles       = 100
-	maxBackupYAMLBytes      = 4 << 20
-	maxBackupRules          = 1000
-	maxBackupRulesBytes     = 1 << 20
-	maxBackupJournalEntries = 700
-	legacyBackupScope       = "导出包含已保存的配置、订阅元数据、自定义规则及存在的上一版 YAML；不包含本地设置（导入时仅同步当前配置名称）、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
-	overrideBackupScope     = "导出包含已保存的配置、订阅元数据、自定义规则、独立全局/每配置覆写及存在的上一版 YAML；包含端口偏好（还原后下次程序启动生效）；不包含其它本地启动设置、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
-	backupScope             = "导出包含已保存的配置、订阅元数据、自定义规则及存在的上一版 YAML；包含端口偏好（还原后下次程序启动生效）；不包含其它本地启动设置、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
+	maxBackupJSONBytes       = 64 << 20
+	maxBackupProfiles        = 100
+	maxBackupYAMLBytes       = 4 << 20
+	maxBackupRules           = 1000
+	maxBackupRulesBytes      = 1 << 20
+	maxBackupJournalEntries  = 700
+	profileArchiveTokenBytes = 16
+	legacyBackupScope        = "导出包含已保存的配置、订阅元数据、自定义规则及存在的上一版 YAML；不包含本地设置（导入时仅同步当前配置名称）、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
+	overrideBackupScope      = "导出包含已保存的配置、订阅元数据、自定义规则、独立全局/每配置覆写及存在的上一版 YAML；包含端口偏好（还原后下次程序启动生效）；不包含其它本地启动设置、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
+	backupScope              = "导出包含已保存的配置、订阅元数据、自定义规则及存在的上一版 YAML；包含端口偏好（还原后下次程序启动生效）；不包含其它本地启动设置、API secret、代理状态、日志、缓存、浏览器草稿或已删除配置。"
 )
 
 var errInvalidBackup = errors.New("invalid backup")
+var errBackupTooLarge = fmt.Errorf("portable backup exceeds 64 MiB: %w", errInvalidBackup)
 var errBackupCommit = errors.New("backup transaction failed")
 
 type backupUpdate struct {
@@ -75,10 +78,12 @@ type backupDocument struct {
 	Checksum      string          `json:"checksum,omitempty"`
 }
 type backupJournalEntry struct {
-	Path    string `json:"path"`
-	Existed bool   `json:"existed"`
-	SHA256  string `json:"sha256,omitempty"`
-	Size    int64  `json:"size,omitempty"`
+	Path     string `json:"path"`
+	Existed  bool   `json:"existed"`
+	SHA256   string `json:"sha256,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	MoveFrom string `json:"moveFrom,omitempty"`
+	MoveTo   string `json:"moveTo,omitempty"`
 }
 type backupJournal struct {
 	Scoped  bool                 `json:"scoped,omitempty"`
@@ -89,6 +94,7 @@ type backupFileChange struct {
 	Path    string
 	Content []byte
 	Remove  bool
+	MoveTo  string // Move the existing regular source to this no-clobber managed path.
 }
 
 func sha256Hex(content []byte) string {
@@ -108,7 +114,11 @@ func (a *Application) Backup(w http.ResponseWriter, r *http.Request) {
 		data, err := a.exportBackup()
 		a.finish(backupSafeError(err))
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "无法生成完整配置备份"})
+			message := "无法生成完整配置备份"
+			if errors.Is(err, errBackupTooLarge) {
+				message = "完整配置备份超过 64 MiB 导出限制"
+			}
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: message})
 			return
 		}
 		filename := "mihomolite-backup-" + time.Now().UTC().Format("20060102T150405Z") + ".json"
@@ -132,11 +142,12 @@ func (a *Application) Backup(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBackupJSONBytes)
 		data, readErr := io.ReadAll(r.Body)
 		err := readErr
-		recoverySnapshot := ""
+		var recoverySnapshot, localRecoveryJournal string
 		if err == nil {
 			err = a.importBackup(data)
 			if err == nil {
 				recoverySnapshot = a.latestRecoverySnapshot()
+				localRecoveryJournal = a.lastLocalRecoveryJournal
 			}
 		}
 		var response ProfileResponse
@@ -157,10 +168,11 @@ func (a *Application) Backup(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, struct {
 			ProfileResponse
-			Restored         bool   `json:"restored"`
-			Scope            string `json:"scope"`
-			RecoverySnapshot string `json:"recoverySnapshot"`
-		}{ProfileResponse: response, Restored: true, Scope: backupScope, RecoverySnapshot: recoverySnapshot})
+			Restored             bool   `json:"restored"`
+			Scope                string `json:"scope"`
+			RecoverySnapshot     string `json:"recoverySnapshot"`
+			LocalRecoveryJournal string `json:"localRecoveryJournal,omitempty"`
+		}{ProfileResponse: response, Restored: true, Scope: backupScope, RecoverySnapshot: recoverySnapshot, LocalRecoveryJournal: localRecoveryJournal})
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "不支持的请求方法"})
@@ -173,6 +185,9 @@ func backupSafeError(err error) error {
 	}
 	if errors.Is(err, errBackupCommit) {
 		return errors.New("配置备份事务失败，已尝试恢复原有数据")
+	}
+	if errors.Is(err, errBackupTooLarge) {
+		return errors.New("完整配置备份超过 64 MiB 导出限制")
 	}
 	return errors.New("备份无效或未通过安全校验，现有配置未更改")
 }
@@ -215,10 +230,17 @@ func (a *Application) exportBackup() ([]byte, error) {
 	if overrides.Global != "" || len(overrides.Profiles) > 0 {
 		doc.Overrides = &overrides
 	}
+	// JSON strings cannot be shorter than their raw UTF-8 YAML. Stop
+	// collecting an oversized library before building a large JSON document.
+	yamlBytes := 0
 	for _, p := range store.Profiles {
 		content, err := os.ReadFile(a.profileContentPath(p.ID))
 		if err != nil || len(content) == 0 || len(content) > maxBackupYAMLBytes || !utf8.Valid(content) {
 			return nil, errInvalidBackup
+		}
+		yamlBytes += len(content)
+		if yamlBytes >= maxBackupJSONBytes {
+			return nil, errBackupTooLarge
 		}
 		item := backupProfile{ID: p.ID, Name: p.Name, Source: p.Source, URL: p.URL, Traffic: p.Traffic, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt, Size: int64(len(content)), Active: p.ID == store.ActiveID, AutoUpdateHours: p.AutoUpdateHours, NextUpdateAt: p.NextUpdateAt, UpdatePolicy: p.UpdatePolicy, UpdateRetry: p.UpdateRetry, TrafficScanned: p.TrafficScanned, YAML: string(content), SHA256: sha256Hex(content)}
 		if p.LastUpdate != nil {
@@ -228,6 +250,10 @@ func (a *Application) exportBackup() ([]byte, error) {
 		if err == nil {
 			if len(prior) == 0 || len(prior) > maxBackupYAMLBytes || !utf8.Valid(prior) {
 				return nil, errInvalidBackup
+			}
+			yamlBytes += len(prior)
+			if yamlBytes >= maxBackupJSONBytes {
+				return nil, errBackupTooLarge
 			}
 			item.PreviousYAML = string(prior)
 			item.PreviousSHA256 = sha256Hex(prior)
@@ -243,10 +269,16 @@ func (a *Application) exportBackup() ([]byte, error) {
 	if err != nil {
 		return nil, errInvalidBackup
 	}
+	if len(raw) >= maxBackupJSONBytes {
+		return nil, errBackupTooLarge
+	}
 	doc.Checksum = sha256Hex(raw)
 	output, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil || len(output)+1 > maxBackupJSONBytes {
+	if err != nil {
 		return nil, errInvalidBackup
+	}
+	if len(output)+1 > maxBackupJSONBytes {
+		return nil, errBackupTooLarge
 	}
 	return append(output, '\n'), nil
 }
@@ -565,14 +597,11 @@ func checkBackupResourcePaths(content []byte) error {
 				return errInvalidBackup
 			}
 			if field := mappingValue(provider, "path"); field != nil {
-				path := strings.TrimSpace(field.Value)
-				if field.Kind != yaml.ScalarNode || path == "" || filepath.IsAbs(path) || strings.Contains(path, ":") || strings.HasPrefix(path, "\\") {
+				if field.Kind != yaml.ScalarNode {
 					return errInvalidBackup
 				}
-				for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
-					if part == ".." || part == "~" {
-						return errInvalidBackup
-					}
+				if _, err := validateProviderResourcePath(field.Value); err != nil {
+					return errInvalidBackup
 				}
 			}
 			if field := mappingValue(provider, "url"); field != nil {
@@ -836,13 +865,32 @@ func validBackupRelativePath(path string) bool {
 		return false
 	}
 	name := strings.TrimPrefix(path, "profiles/")
-	for _, suffix := range []string{".yaml", ".yaml.bak", ".subscription-diff.json"} {
+	for _, suffix := range []string{".yaml", ".yaml.bak", ".subscription-diff.json", ".yaml.deleted"} {
 		id := strings.TrimSuffix(name, suffix)
 		if id != name && validProfileID(id) {
 			return true
 		}
 	}
-	return false
+	// New archive names end with a fixed-width hex token. Keep accepting
+	// the legacy suffix above so startup can replay old prepared journals.
+	id, token, ok := strings.Cut(name, ".yaml.deleted-")
+	if !ok || !validProfileID(id) || len(token) != 2*profileArchiveTokenBytes {
+		return false
+	}
+	_, err := hex.DecodeString(token)
+	return err == nil
+}
+
+func validBackupMove(source, destination string) bool {
+	if !validBackupRelativePath(source) || !validBackupRelativePath(destination) {
+		return false
+	}
+	if !strings.HasPrefix(source, "profiles/") || !strings.HasPrefix(destination, "profiles/") {
+		return false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(source, "profiles/"), ".yaml")
+	return validProfileID(id) && source == "profiles/"+id+".yaml" &&
+		(destination == source+".deleted" || strings.HasPrefix(destination, source+".deleted-"))
 }
 func backupTarget(dataDir, rel string) string {
 	if rel == "@launcher.json" {
@@ -852,15 +900,36 @@ func backupTarget(dataDir, rel string) string {
 }
 
 var backupReplaceFile = replaceFile
+var backupMoveNoReplace = componentRenameNoReplace
+
+type managedCommitMode uint8
+
+const (
+	managedWithPortableSnapshot managedCommitMode = iota
+	managedScopedSubscription
+	managedReusableProfileJournal
+)
+
+const profileTransactionSlotName = "snapshot-profile-transaction"
 
 func (a *Application) commitBackupFiles(changes []backupFileChange) error {
-	return a.commitManagedFiles(changes, true)
+	return a.commitManagedFiles(changes, managedWithPortableSnapshot)
+}
+
+// Profile mutations reuse a checked changed-file journal. Full portable
+// snapshots remain reserved for explicit backup restore operations.
+func (a *Application) commitProfileFiles(changes []backupFileChange) error {
+	return a.commitManagedFiles(changes, managedReusableProfileJournal)
+}
+
+func (a *Application) commitLocalProfileFiles(changes []backupFileChange) error {
+	return a.commitProfileFiles(changes)
 }
 
 // Scheduled content updates keep a scoped recovery journal, not a full export
 // of every subscription. The same checked targets and startup recovery apply.
 func (a *Application) commitSubscriptionFiles(changes []backupFileChange) error {
-	return a.commitManagedFiles(changes, false)
+	return a.commitManagedFiles(changes, managedScopedSubscription)
 }
 
 func scopedSubscriptionPath(path, id string) bool {
@@ -886,11 +955,236 @@ func scopedSubscriptionID(changes []backupFileChange) (string, error) {
 		return "", errInvalidBackup
 	}
 	for _, change := range changes {
-		if !scopedSubscriptionPath(change.Path, id) {
+		if change.MoveTo != "" || !scopedSubscriptionPath(change.Path, id) {
 			return "", errInvalidBackup
 		}
 	}
 	return id, nil
+}
+
+func validateProfileJournalImages(root string, journal *backupJournal) error {
+	allowed := make(map[string]backupJournalEntry)
+	if journal != nil {
+		for _, entry := range journal.Entries {
+			if entry.Existed {
+				allowed[entry.Path] = entry
+			}
+		}
+	}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errInvalidBackup
+		}
+		if path == root {
+			if !info.IsDir() {
+				return errInvalidBackup
+			}
+			return nil
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return errInvalidBackup
+		}
+		relative = filepath.ToSlash(relative)
+		if info.IsDir() {
+			if relative != "profiles" {
+				return errInvalidBackup
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() || !validBackupRelativePath(relative) {
+			return errInvalidBackup
+		}
+		if journal != nil {
+			entry, ok := allowed[relative]
+			if !ok || info.Size() != entry.Size {
+				return errInvalidBackup
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || sha256Hex(raw) != entry.SHA256 {
+				return errInvalidBackup
+			}
+			delete(allowed, relative)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if journal != nil && len(allowed) != 0 {
+		return errInvalidBackup
+	}
+	return nil
+}
+
+func isAtomicTempName(name string) bool {
+	return strings.HasPrefix(name, ".tmp-") && len(name) > len(".tmp-")
+}
+
+func cleanSlotTempFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !isAtomicTempName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if checkBackupPath(path) != nil {
+			return errInvalidBackup
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return errInvalidBackup
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareProfileJournalSlot(root string) (string, error) {
+	snapshot := filepath.Join(root, profileTransactionSlotName)
+	if err := checkBackupPath(snapshot); err != nil {
+		return "", errInvalidBackup
+	}
+	info, err := os.Lstat(snapshot)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(snapshot, 0o700); err != nil {
+			return "", err
+		}
+		marker := filepath.Join(snapshot, "profile-transaction.slot")
+		if err := atomicWrite(marker, []byte("mihomo-profile-transaction-v1\n"), 0o600); err != nil {
+			_ = os.Remove(snapshot)
+			return "", err
+		}
+		return snapshot, nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errInvalidBackup
+	}
+	// Never clean temp files if an active prepared journal exists.
+	journalPath := filepath.Join(snapshot, "journal.json")
+	if checkBackupPath(journalPath) != nil {
+		return "", errInvalidBackup
+	}
+	journalFound := false
+	if jInfo, jErr := os.Lstat(journalPath); jErr == nil {
+		if !jInfo.Mode().IsRegular() || jInfo.Mode()&os.ModeSymlink != 0 {
+			return "", errInvalidBackup
+		}
+		raw, err := os.ReadFile(journalPath)
+		if err != nil {
+			return "", err
+		}
+		journal, err := decodeManagedJournal(raw, snapshot)
+		if err != nil || journal.Scoped {
+			return "", errInvalidBackup
+		}
+		if journal.State == "prepared" {
+			return "", errBackupCommit
+		}
+		if journal.State != "committed" && journal.State != "rolled-back" {
+			return "", errInvalidBackup
+		}
+		journalFound = true
+	} else if !errors.Is(jErr, os.ErrNotExist) {
+		return "", jErr
+	}
+	// No active prepared transaction: safely remove crashed atomicWrite .tmp-* leftovers.
+	if err := cleanSlotTempFiles(snapshot); err != nil {
+		return "", err
+	}
+	if err := cleanSlotTempFiles(filepath.Join(snapshot, "files")); err != nil {
+		return "", err
+	}
+	if err := cleanSlotTempFiles(filepath.Join(snapshot, "files", "profiles")); err != nil {
+		return "", err
+	}
+	marker := filepath.Join(snapshot, "profile-transaction.slot")
+	if checkBackupPath(marker) != nil {
+		return "", errInvalidBackup
+	}
+	markerInfo, err := os.Lstat(marker)
+	if errors.Is(err, os.ErrNotExist) {
+		// A crash between mkdir and the initial marker write leaves a harmless
+		// empty directory (after cleaning crashed .tmp-* files). Repair only
+		// that exact state; never adopt or erase an unmarked slot with other files.
+		entries, readErr := os.ReadDir(snapshot)
+		if readErr != nil || len(entries) != 0 {
+			return "", errInvalidBackup
+		}
+		if err := atomicWrite(marker, []byte("mihomo-profile-transaction-v1\n"), 0o600); err != nil {
+			return "", err
+		}
+		markerInfo, err = os.Lstat(marker)
+	}
+	if err != nil || !markerInfo.Mode().IsRegular() {
+		return "", errInvalidBackup
+	}
+	markerBytes, err := os.ReadFile(marker)
+	if err != nil || string(markerBytes) != "mihomo-profile-transaction-v1\n" {
+		return "", errInvalidBackup
+	}
+	entries, err := os.ReadDir(snapshot)
+	if err != nil {
+		return "", err
+	}
+	filesFound := false
+	for _, entry := range entries {
+		path := filepath.Join(snapshot, entry.Name())
+		if checkBackupPath(path) != nil {
+			return "", errInvalidBackup
+		}
+		switch entry.Name() {
+		case "profile-transaction.slot":
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				return "", errInvalidBackup
+			}
+		case "journal.json":
+			if !journalFound {
+				return "", errInvalidBackup
+			}
+		case "files":
+			if !entry.IsDir() {
+				return "", errInvalidBackup
+			}
+			filesFound = true
+		default:
+			return "", errInvalidBackup
+		}
+	}
+	if filesFound {
+		files := filepath.Join(snapshot, "files")
+		if checkBackupPath(files) != nil || validateProfileJournalImages(files, nil) != nil {
+			return "", errInvalidBackup
+		}
+	}
+	return snapshot, nil
+}
+
+func clearProfileJournalImages(snapshot string) error {
+	files := filepath.Join(snapshot, "files")
+	if checkBackupPath(files) != nil {
+		return errInvalidBackup
+	}
+	info, err := os.Lstat(files)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || validateProfileJournalImages(files, nil) != nil {
+		return errInvalidBackup
+	}
+	return os.RemoveAll(files)
 }
 
 func decodeManagedJournal(raw []byte, directory string) (backupJournal, error) {
@@ -903,17 +1197,41 @@ func decodeManagedJournal(raw []byte, directory string) (backupJournal, error) {
 	if len(journal.Entries) == 0 && !(journal.Scoped && journal.State == "staging") {
 		return journal, errInvalidBackup
 	}
+	seen := map[string]backupJournalEntry{}
+	scopedID := ""
 	if journal.Scoped {
-		id := strings.TrimPrefix(filepath.Base(directory), "snapshot-subscription-")
-		if !validProfileID(id) || filepath.Base(directory) != "snapshot-subscription-"+id {
+		scopedID = strings.TrimPrefix(filepath.Base(directory), "snapshot-subscription-")
+		if !validProfileID(scopedID) || filepath.Base(directory) != "snapshot-subscription-"+scopedID {
 			return journal, errInvalidBackup
 		}
-		seen := map[string]bool{}
-		for _, entry := range journal.Entries {
-			if !scopedSubscriptionPath(entry.Path, id) || seen[entry.Path] {
+	}
+	for _, entry := range journal.Entries {
+		if !validBackupRelativePath(entry.Path) || seen[entry.Path].Path != "" {
+			return journal, errInvalidBackup
+		}
+		if journal.Scoped && !scopedSubscriptionPath(entry.Path, scopedID) {
+			return journal, errInvalidBackup
+		}
+		if entry.MoveTo != "" && !validBackupMove(entry.Path, entry.MoveTo) {
+			return journal, errInvalidBackup
+		}
+		if entry.MoveFrom != "" && !validBackupMove(entry.MoveFrom, entry.Path) {
+			return journal, errInvalidBackup
+		}
+		seen[entry.Path] = entry
+	}
+	for _, entry := range journal.Entries {
+		if entry.MoveTo != "" {
+			destination, ok := seen[entry.MoveTo]
+			if !ok || destination.MoveFrom != entry.Path || !entry.Existed || destination.Existed || entry.Size != destination.Size || entry.SHA256 != destination.SHA256 {
 				return journal, errInvalidBackup
 			}
-			seen[entry.Path] = true
+		}
+		if entry.MoveFrom != "" {
+			source, ok := seen[entry.MoveFrom]
+			if !ok || source.MoveTo != entry.Path || !source.Existed || entry.Existed || source.Size != entry.Size || source.SHA256 != entry.SHA256 {
+				return journal, errInvalidBackup
+			}
 		}
 	}
 	switch journal.State {
@@ -928,11 +1246,23 @@ func decodeManagedJournal(raw []byte, directory string) (backupJournal, error) {
 	return journal, nil
 }
 
-func (a *Application) commitManagedFiles(changes []backupFileChange, completeSnapshot bool) error {
+func (a *Application) commitManagedFiles(changes []backupFileChange, mode managedCommitMode) error {
+	portableSnapshot := mode == managedWithPortableSnapshot
+	scoped := mode == managedScopedSubscription
+	reusableProfileJournal := mode == managedReusableProfileJournal
+	if mode > managedReusableProfileJournal {
+		return errInvalidBackup
+	}
 	if len(changes) == 0 {
 		return nil
 	}
-	if len(changes) > maxBackupJournalEntries {
+	journalEntryCount := len(changes)
+	for _, change := range changes {
+		if change.MoveTo != "" {
+			journalEntryCount++
+		}
+	}
+	if journalEntryCount > maxBackupJournalEntries {
 		return errInvalidBackup
 	}
 	a.backupFiles.Lock()
@@ -941,19 +1271,42 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 		return err
 	}
 	seen := map[string]bool{}
+	moves := map[string]string{} // destination -> source
 	for _, change := range changes {
-		if seen[change.Path] || ensureBackupTarget(a.dataDir, change.Path) != nil {
+		if seen[change.Path] || ensureBackupTarget(a.dataDir, change.Path) != nil || (change.Remove && change.MoveTo != "") {
 			return errInvalidBackup
 		}
 		seen[change.Path] = true
+		if change.MoveTo != "" {
+			if change.Remove || len(change.Content) != 0 || !validBackupMove(change.Path, change.MoveTo) || seen[change.MoveTo] || ensureBackupTarget(a.dataDir, change.MoveTo) != nil {
+				return errInvalidBackup
+			}
+			if _, exists := moves[change.Path]; exists {
+				return errInvalidBackup
+			}
+			moves[change.MoveTo] = change.Path
+		}
 	}
-	// Manual destructive operations retain a complete importable snapshot.
-	// Routine updates only retain the changed-file recovery images below.
+	for destination, source := range moves {
+		if seen[destination] || ensureBackupTarget(a.dataDir, source) != nil {
+			return errInvalidBackup
+		}
+		if _, err := os.Lstat(backupTarget(a.dataDir, source)); err != nil {
+			return errInvalidBackup
+		}
+		if _, err := os.Lstat(backupTarget(a.dataDir, destination)); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return errInvalidBackup
+		}
+	}
+	// The changed-file journal below is required for every transaction.
+	// Retain a separate importable snapshot for manual operations only when
+	// it fits the portable format. Its aggregate size cap is not a local
+	// transaction limit; other export errors still fail closed.
 	var before []byte
-	if completeSnapshot {
+	if portableSnapshot {
 		var err error
 		before, err = a.exportBackup()
-		if err != nil {
+		if err != nil && !errors.Is(err, errBackupTooLarge) {
 			return err
 		}
 	}
@@ -963,7 +1316,7 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 	}
 	defer os.RemoveAll(stage)
 	for _, change := range changes {
-		if !change.Remove {
+		if !change.Remove && change.MoveTo == "" {
 			if err := atomicWrite(filepath.Join(stage, filepath.FromSlash(change.Path)), change.Content, 0o600); err != nil {
 				return err
 			}
@@ -977,7 +1330,20 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 		return err
 	}
 	var snapshot string
-	if completeSnapshot {
+	if reusableProfileJournal {
+		snapshot, err = prepareProfileJournalSlot(root)
+		if errors.Is(err, errBackupCommit) {
+			a.mu.Lock()
+			a.backupRecoveryBlocked = true
+			a.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if err := clearProfileJournalImages(snapshot); err != nil {
+			return err
+		}
+	} else if !scoped {
 		snapshot, err = os.MkdirTemp(root, "snapshot-"+time.Now().UTC().Format("20060102T150405.000000000Z")+"-")
 		if err != nil {
 			return err
@@ -1019,16 +1385,34 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 			return err
 		}
 	}
-	if completeSnapshot {
+	if before != nil {
 		if err := atomicWrite(filepath.Join(snapshot, "backup.json"), before, 0o600); err != nil {
 			return err
 		}
 	}
-	journal := backupJournal{Scoped: !completeSnapshot, State: "prepared", Entries: make([]backupJournalEntry, 0, len(changes))}
+	journal := backupJournal{Scoped: scoped, State: "prepared", Entries: make([]backupJournalEntry, 0, len(changes))}
 	for _, change := range changes {
 		target := backupTarget(a.dataDir, change.Path)
 		entry := backupJournalEntry{Path: change.Path}
 		info, readErr := os.Lstat(target)
+		if change.MoveTo != "" {
+			if readErr != nil || !info.Mode().IsRegular() || info.Size() > 16<<20 {
+				return errInvalidBackup
+			}
+			raw, readErr := os.ReadFile(target)
+			if readErr != nil {
+				return readErr
+			}
+			if err := atomicWrite(filepath.Join(snapshot, "files", filepath.FromSlash(change.Path)), raw, 0o600); err != nil {
+				return err
+			}
+			entry.Existed = true
+			entry.SHA256, entry.Size = sha256Hex(raw), int64(len(raw))
+			entry.MoveTo = change.MoveTo
+			destination := backupJournalEntry{Path: change.MoveTo, MoveFrom: change.Path, Size: entry.Size, SHA256: entry.SHA256}
+			journal.Entries = append(journal.Entries, entry, destination)
+			continue
+		}
 		if readErr == nil {
 			if !info.Mode().IsRegular() || info.Size() > 16<<20 {
 				return errInvalidBackup
@@ -1069,7 +1453,12 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 			return rollback()
 		}
 		target := backupTarget(a.dataDir, change.Path)
-		if change.Remove {
+		if change.MoveTo != "" {
+			if err := ensureBackupTarget(a.dataDir, change.MoveTo); err != nil {
+				return rollback()
+			}
+			err = backupMoveNoReplace(target, backupTarget(a.dataDir, change.MoveTo))
+		} else if change.Remove {
 			err = os.Remove(target)
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
@@ -1088,8 +1477,14 @@ func (a *Application) commitManagedFiles(changes []backupFileChange, completeSna
 	if err := writeBackupJournal(snapshot, journal); err != nil {
 		return rollback()
 	}
-	if completeSnapshot {
-		a.lastBackupSnapshot = filepath.ToSlash(filepath.Join("data", "backup-import-recovery", filepath.Base(snapshot), "backup.json"))
+	if portableSnapshot {
+		relative := filepath.Join("data", "backup-import-recovery", filepath.Base(snapshot))
+		a.lastBackupSnapshot, a.lastLocalRecoveryJournal = "", ""
+		if before != nil {
+			a.lastBackupSnapshot = filepath.ToSlash(filepath.Join(relative, "backup.json"))
+		} else {
+			a.lastLocalRecoveryJournal = filepath.ToSlash(filepath.Join(relative, "journal.json"))
+		}
 	}
 	return nil
 }
@@ -1119,44 +1514,95 @@ func writeBackupJournal(dir string, journal backupJournal) error {
 	}
 	return atomicWrite(filepath.Join(dir, "journal.json"), raw, 0o600)
 }
+func readBackupJournalImage(snapshot string, entry backupJournalEntry) ([]byte, error) {
+	source := filepath.Join(snapshot, "files", filepath.FromSlash(entry.Path))
+	if checkBackupPath(source) != nil {
+		return nil, errInvalidBackup
+	}
+	info, err := os.Lstat(source)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != entry.Size || entry.Size > 16<<20 {
+		return nil, errInvalidBackup
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil || int64(len(raw)) != entry.Size || sha256Hex(raw) != entry.SHA256 {
+		return nil, errInvalidBackup
+	}
+	return raw, nil
+}
+
 func restoreBackupJournal(dataDir, snapshot string, journal backupJournal) error {
 	if len(journal.Entries) == 0 || len(journal.Entries) > maxBackupJournalEntries || checkBackupPath(snapshot) != nil {
 		return errInvalidBackup
 	}
-	seen := map[string]bool{}
-	originals := map[string][]byte{}
-	// Validate every source first, so corrupt snapshots never cause partial restore.
+	seen := map[string]backupJournalEntry{}
+	// Validate every source and move pair first, so corrupt snapshots never cause partial restore.
 	for _, entry := range journal.Entries {
-		if seen[entry.Path] || ensureBackupTarget(dataDir, entry.Path) != nil {
+		if !validBackupRelativePath(entry.Path) || seen[entry.Path].Path != "" || ensureBackupTarget(dataDir, entry.Path) != nil {
 			return errInvalidBackup
 		}
-		seen[entry.Path] = true
-		if entry.Existed {
-			source := filepath.Join(snapshot, "files", filepath.FromSlash(entry.Path))
-			if checkBackupPath(source) != nil {
+		seen[entry.Path] = entry
+	}
+	for _, entry := range journal.Entries {
+		if entry.MoveTo != "" {
+			destination, ok := seen[entry.MoveTo]
+			if !validBackupMove(entry.Path, entry.MoveTo) || !ok || destination.MoveFrom != entry.Path || !entry.Existed || destination.Existed || entry.Size != destination.Size || entry.SHA256 != destination.SHA256 {
 				return errInvalidBackup
 			}
-			info, err := os.Lstat(source)
-			if err != nil || !info.Mode().IsRegular() || info.Size() != entry.Size || entry.Size > 16<<20 {
+		}
+		if entry.MoveFrom != "" {
+			source, ok := seen[entry.MoveFrom]
+			if !validBackupMove(entry.MoveFrom, entry.Path) || !ok || source.MoveTo != entry.Path || !source.Existed || entry.Existed || source.Size != entry.Size || source.SHA256 != entry.SHA256 {
 				return errInvalidBackup
 			}
-			raw, err := os.ReadFile(source)
-			if err != nil || sha256Hex(raw) != entry.SHA256 {
-				return errInvalidBackup
+		}
+	}
+	// Check all images before touching any target, but don't retain the
+	// whole library in memory. Recheck each image when reading it to restore.
+	for _, entry := range journal.Entries {
+		if !entry.Existed {
+			continue
+		}
+		raw, err := readBackupJournalImage(snapshot, entry)
+		if err != nil {
+			return err
+		}
+		if entry.MoveTo != "" {
+			if err := validateBackupMoveRestore(dataDir, entry, raw); err != nil {
+				return err
 			}
-			originals[entry.Path] = raw
+		}
+	}
+	// Restore move pairs before ordinary targets, without overwriting a
+	// newly created source or hiding an archive conflict.
+	for _, entry := range journal.Entries {
+		if entry.MoveTo != "" {
+			raw, err := readBackupJournalImage(snapshot, entry)
+			if err != nil {
+				return err
+			}
+			if err := restoreBackupMove(dataDir, entry, raw); err != nil {
+				return err
+			}
 		}
 	}
 	var result error
 	for index := len(journal.Entries) - 1; index >= 0; index-- {
 		entry := journal.Entries[index]
+		if entry.MoveTo != "" || entry.MoveFrom != "" {
+			continue
+		}
 		target := backupTarget(dataDir, entry.Path)
 		if err := ensureBackupTarget(dataDir, entry.Path); err != nil {
 			result = errors.Join(result, err)
 			continue
 		}
 		if entry.Existed {
-			if err := atomicWrite(target, originals[entry.Path], 0o600); err != nil {
+			raw, err := readBackupJournalImage(snapshot, entry)
+			if err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+			if err := atomicWrite(target, raw, 0o600); err != nil {
 				result = errors.Join(result, err)
 			}
 		} else if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1164,6 +1610,72 @@ func restoreBackupJournal(dataDir, snapshot string, journal backupJournal) error
 		}
 	}
 	return result
+}
+func validateBackupMoveRestore(dataDir string, entry backupJournalEntry, original []byte) error {
+	source, destination := backupTarget(dataDir, entry.Path), backupTarget(dataDir, entry.MoveTo)
+	if ensureBackupTarget(dataDir, entry.Path) != nil || ensureBackupTarget(dataDir, entry.MoveTo) != nil {
+		return errInvalidBackup
+	}
+	raw, err := os.ReadFile(source)
+	if err == nil {
+		// The original source proves the move did not consume it (or a prior
+		// rollback already restored it). Leave any colliding archive untouched.
+		if !bytes.Equal(raw, original) {
+			return errInvalidBackup
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	raw, err = os.ReadFile(destination)
+	if err == nil {
+		if int64(len(raw)) != entry.Size || sha256Hex(raw) != entry.SHA256 {
+			return errInvalidBackup
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+func restoreBackupMove(dataDir string, entry backupJournalEntry, original []byte) error {
+	if err := validateBackupMoveRestore(dataDir, entry, original); err != nil {
+		return err
+	}
+	source, destination := backupTarget(dataDir, entry.Path), backupTarget(dataDir, entry.MoveTo)
+	if _, err := os.Lstat(source); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := os.Lstat(destination); err == nil {
+		return backupMoveNoReplace(destination, source)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// Both names may be absent after an interrupted rollback. Create without
+	// replacing anything that appeared after the preceding validation.
+	file, err := os.CreateTemp(filepath.Dir(source), ".profile-restore-")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	defer os.Remove(name)
+	if err = file.Chmod(0o600); err == nil {
+		_, err = file.Write(original)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return backupMoveNoReplace(name, source)
 }
 func (a *Application) recoverInterruptedBackupImports() error {
 	root := filepath.Join(a.dataDir, "backup-import-recovery")

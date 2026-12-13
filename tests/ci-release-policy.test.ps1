@@ -11,14 +11,17 @@ $checker = Join-Path $root 'tools/check-workspace.ps1'
 # Packaging-policy integration needs an adopted launcher, CURRENT.json and a release manifest.
 # In a source-only checkout (CI before the controlled build) these do not exist yet: skip explicitly
 # instead of fabricating a binary identity, and let the workflow rerun this file after packaging.
-$prepared = (Test-Path -LiteralPath (Join-Path $root 'MihomoLite.exe') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $root 'CURRENT.json') -PathType Leaf)
+. (Join-Path $root 'tools/workspace-layout.ps1')
+$daily = Get-WorkspaceDailyLayout $root
+$sourceBinary = Join-Path $root $daily.binary
+$prepared = (Test-Path -LiteralPath $sourceBinary -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $root 'CURRENT.json') -PathType Leaf)
 if (-not $prepared) {
     $payload = [ordered]@{ status = 'skipped'; reason = 'source-only checkout: no adopted launcher or CURRENT.json; policy integration runs after the controlled build'; at = [datetime]::UtcNow.ToString('o') }
     [IO.File]::WriteAllText((Join-Path $run 'results.json'), ($payload | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
     Write-Output ('SKIPPED: packaging-policy integration requires a prepared workspace; ' + (Join-Path $run 'results.json'))
     exit 0
 }
-$before = @('MihomoLite.exe','CURRENT.json','release/current.json','launcher.json' | ForEach-Object {
+$before = @($daily.binary,'CURRENT.json','release/current.json',($daily.prefix+'launcher.json') | ForEach-Object {
     $path = Join-Path $root $_
     if (Test-Path -LiteralPath $path -PathType Leaf) { [ordered]@{path=$_;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash} }
 })
@@ -48,7 +51,6 @@ function Load-Functions([string]$File, [string[]]$Names) {
 Load-Functions 'tools/package.ps1' @('Get-PackagePath','Get-PackageNoticePath','Get-PackageFileRecord','Get-PackageNoticeInputs','Assert-PackageLicenseIndex','Assert-PackageInputsUnchanged')
 $payload = Join-Path $run 'payload'
 New-Item -ItemType Directory -Path (Join-Path $payload 'runtime'),(Join-Path $payload 'data/ui'),(Join-Path $payload 'docs'),(Join-Path $payload 'LICENSES/upstream'),(Join-Path $payload 'LICENSES/go') -Force | Out-Null
-$sourceBinary = Join-Path $root 'MihomoLite.exe'
 Copy-Item -LiteralPath $sourceBinary -Destination (Join-Path $payload 'MihomoLite.exe')
 $version = (Get-Item -LiteralPath $sourceBinary).VersionInfo.ProductVersion.Trim()
 $binaryRecord = Get-Record $sourceBinary 'MihomoLite.exe'
@@ -228,11 +230,11 @@ Load-Functions 'build.ps1' @('Get-WorkspacePath','Get-SafeFiles','Get-FileRecord
 $script:Workspace = $root
 $source = @(Get-SourceManifest)
 Assert-True (@($source | Where-Object { $_.path -ceq 'tests/ci-release-policy.test.ps1' }).Count -eq 1) 'Build source manifest records the new release-policy test without Go reruns'
-foreach ($relative in @('.github/workflows/release.yml','tools/build-ci-release.ps1','tools/publish-github-release.ps1','tools/prepare-release-notices.ps1','tools/prepare-release-components.ps1','tests/ci-release.test.ps1','tests/github-release.test.ps1')) {
+foreach ($relative in @('.github/workflows/release.yml','tools/build-ci-release.ps1','tools/release-resource-cache.ps1','tools/publish-github-release.ps1','tools/prepare-release-notices.ps1','tools/prepare-release-components.ps1','tests/release-resource-cache.test.ps1','tests/ci-release.test.ps1','tests/github-release.test.ps1')) {
     if (Test-Path -LiteralPath (Join-Path $root $relative) -PathType Leaf) { Assert-True (@($source | Where-Object { $_.path -ceq $relative }).Count -eq 1) ('Build source manifest covers present '+$relative) }
 }
 $legacySource = Join-Path $run 'historical-source-fixture'
-$optional = @('tools/build-ci-release.ps1','tools/publish-github-release.ps1','tools/release-download.ps1','tools/release-components.ps1','tools/prepare-release-components.ps1','tools/release-notices.ps1','tools/prepare-release-notices.ps1','tests/ci-release-policy.test.ps1','tests/ci-release.test.ps1','tests/github-release.test.ps1','tests/release-components.test.ps1','tests/release-notices.test.ps1','.github/workflows/release.yml','docs/THIRD-PARTY.md')
+$optional = @('tools/release-resource-cache.ps1','tests/release-resource-cache.test.ps1','tools/build-ci-release.ps1','tools/publish-github-release.ps1','tools/release-download.ps1','tools/release-components.ps1','tools/prepare-release-components.ps1','tools/release-notices.ps1','tools/prepare-release-notices.ps1','tests/ci-release-policy.test.ps1','tests/ci-release.test.ps1','tests/github-release.test.ps1','tests/release-components.test.ps1','tests/release-notices.test.ps1','.github/workflows/release.yml','docs/THIRD-PARTY.md')
 foreach ($record in $source) {
     if ($optional -ccontains $record.path) { continue }
     $path = Join-Path $legacySource $record.path

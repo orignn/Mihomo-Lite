@@ -82,15 +82,15 @@ test('unsent rule form can be saved from the leave decision', async () => {
 });
 
 test('external YAML change or switched profile cannot silently overwrite from a draft', async () => {
- const ui = fixture(); editYAML(ui); ui.profiles[0].content = 'external change'; ui.context.confirm = () => false;
- await ui.get('save').onclick(); assert.equal(ui.profiles[0].content, 'external change'); assert.equal(ui.get('config').value, 'synthetic draft');
- ui.context.confirm = () => true; await ui.context.profileAction('switch', 'b'.repeat(64)); await ui.get('save').onclick();
+ const ui = fixture(); editYAML(ui); ui.profiles[0].content = 'external change';
+ const save=ui.get('save').onclick(); await new Promise(setImmediate);ui.answerDialog('取消'); await save; assert.equal(ui.profiles[0].content, 'external change'); assert.equal(ui.get('config').value, 'synthetic draft');
+ await ui.context.profileAction('switch', 'b'.repeat(64)); await ui.get('save').onclick();
  assert.equal(ui.profiles[1].content, 'synthetic B'); assert.equal(ui.get('config').value, 'synthetic draft');
 });
 
 test('profile switch offers draft protection and keep leaves a restorable draft', async () => {
  const ui = fixture(); await ui.context.loadProfiles(); editYAML(ui);
- const card = ui.get('profileList').children[1], button = card.children[1].children.find(button => button.textContent === '切换');
+ const card = ui.get('profileList').children[1], button = card.children.find(group => group.className === 'profile-linehead').children.find(group => group.className === 'profile-buttons').children.find(button => button.textContent === '切换');
  const switching = button.onclick(); assert.equal(ui.get('draftDecision').open, true); await ui.get('draftKeep').onclick(); await switching;
  assert.equal(ui.run('editorOpen'), false); assert.equal(ui.context.readDraftStore().yaml[yamlId].content, 'synthetic draft');
 });
@@ -115,7 +115,7 @@ test('form-only draft restores onto the latest saved rule list', async () => {
  const newer=[...initialRules,{id:'external',type:'DOMAIN',value:'external.example',policy:'REJECT',enabled:true}];
  const reloaded=fixture({rules:newer,storage:ui.storage});await reloaded.context.loadRules();
  assert.equal(reloaded.run('rules.length'),2);assert.equal(reloaded.get('ruleValue').value,'new.example');
- await reloaded.get('saveRules').onclick();assert.equal(reloaded.server.rules().length,3);assert.equal(reloaded.server.rules()[1].id,'external');
+ const save=reloaded.get('saveRules').onclick();await new Promise(setImmediate);reloaded.answerDialog('覆盖并保存');await save;assert.equal(reloaded.server.rules().length,3);assert.equal(reloaded.server.rules()[1].id,'external');
 });
 
 test('restoring an empty YAML draft does not treat it as an unchanged editor', async () => {
@@ -199,6 +199,59 @@ test('saving a draft conflict keeps the other tab draft and allows a different p
  editYAML(second,'independent beta','b'.repeat(64));assert.equal(second.context.readDraftStore().yaml['b'.repeat(64)].content,'independent beta');
 });
 
+const ruleFixture029 = id => ({ id, type: 'DOMAIN', value: id + '.example', policy: 'DIRECT', enabled: true });
+async function parkEdit029(ui, id) {
+ await ui.context.requestRuleForm(id);
+ ui.get('ruleNote').value = 'draft ' + id; ui.get('ruleNote').oninput();
+ const closing = ui.get('cancelRule').onclick(); await ui.get('draftKeep').onclick(); await closing;
+}
+for (const batch of [false, true]) {
+ test('OPT029 ' + (batch ? 'batch' : 'single') + ' deletion removes only deleted edits before save and reload', async () => {
+  const kept = ruleFixture029('bravo');
+  const ui = fixture({rules: [ruleFixture029('alpha'), ...(batch ? [ruleFixture029('charlie')] : []), kept]});
+  await ui.context.loadRules();
+  await parkEdit029(ui, 'bravo');
+  if (batch) await parkEdit029(ui, 'charlie');
+  await ui.context.requestRuleForm('alpha');
+  ui.get('ruleNote').value = 'deleted alpha draft'; ui.get('ruleNote').oninput();
+  const rows = ui.get('rulesList').children;
+  let deletion;
+  if (batch) {
+   for (const row of rows.slice(0, 2)) { const box = row.children[0]; box.checked = true; box.onchange(); }
+   deletion=ui.get('bulkDelete').onclick();
+  } else deletion=rows[0].querySelector('.delete').onclick();
+  ui.answerDialog(batch?'删除选中':'删除');await deletion;
+  assert.equal(await ui.get('saveRules').onclick(), true);
+  await ui.context.loadRules();
+  assert.deepEqual(ui.server.rules(), [kept], 'save and reread must not recreate deleted alpha');
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(rules)')), [kept]);
+  assert.equal(ui.get('ruleForm').style.display, 'none');
+  const drafts = ui.context.readDraftStore().rules;
+  assert.equal(drafts.form, null);
+  assert.deepEqual(Array.from(drafts.forms, form => form.editingID), ['bravo']);
+  await ui.context.requestRuleForm('bravo');
+  assert.equal(ui.get('ruleNote').value, 'draft bravo');
+ });
+}
+
+test('OPT029 restored edit of a missing ID cannot append, but true new form can', async () => {
+ const kept = ruleFixture029('bravo');
+ const storage = new Map();
+ const previous = fixture({rules: [ruleFixture029('alpha'), kept], storage});
+ await previous.context.loadRules(); await previous.context.requestRuleForm('alpha');
+ previous.get('ruleNote').value = 'orphaned edit'; previous.get('ruleNote').oninput();
+ const ui = fixture({rules: [kept], storage});
+ await ui.context.loadRules();
+ assert.equal(await ui.get('saveRules').onclick(), false, 'saving a missing edit must fail closed');
+ assert.deepEqual(ui.server.rules(), [kept]);
+ assert.equal(ui.requests.some(r => r.route === '/api/rules' && r.method === 'PUT'), false);
+ const closing = ui.get('cancelRule').onclick(); await ui.get('draftDiscard').onclick(); await closing;
+ await ui.get('addRule').onclick();
+ ui.get('ruleValue').value = 'new.example'; ui.get('ruleValue').oninput();
+ const save=ui.get('saveRules').onclick();await new Promise(setImmediate);ui.answerDialog('覆盖并保存');assert.equal(await save,true);
+ assert.deepEqual(ui.server.rules().map(rule => rule.value), ['bravo.example', 'new.example']);
+});
+
 test('CRLF YAML loads clean and an unchanged save preserves previous content', async () => {
  const ui=fixture();ui.profiles[0].content='mode: rule\r\nproxies: []\r\n';ui.context.openYAMLEditor(ui.profiles[0].content,yamlId);
  assert.equal(ui.context.yamlDirty(),false);assert.equal(ui.get('config').value,'mode: rule\nproxies: []\n');
@@ -206,8 +259,8 @@ test('CRLF YAML loads clean and an unchanged save preserves previous content', a
 });
 
 test('backup export warns about secrets and restore failure preserves drafts', async () => {
- const ui = fixture(); ui.context.confirm = () => false; await ui.get('exportBackup').onclick(); assert.equal(ui.requests.some(request => request.route === '/api/backup'), false);
- ui.context.confirm = () => true; editYAML(ui); ui.server.failBackup = true;
+ const ui = fixture(); const exporting=ui.get('exportBackup').onclick();assert.match(ui.get('uiDialogMessage').textContent,/密钥/);ui.answerDialog('取消');await exporting; assert.equal(ui.requests.some(request => request.route === '/api/backup'), false);
+ editYAML(ui); ui.server.failBackup = true;
  const restore = ui.get('backupFile').onchange({ target: { files: [{ size: 2, text: async () => '{}' }] } });
- await ui.get('draftKeep').onclick(); await restore; assert.equal(ui.get('config').value, 'synthetic draft'); assert.equal(ui.run('editorOpen'), true);
+ ui.answerDialog('还原备份');await new Promise(setImmediate);await ui.get('draftKeep').onclick(); await restore; assert.equal(ui.get('config').value, 'synthetic draft'); assert.equal(ui.run('editorOpen'), true);
 });

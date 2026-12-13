@@ -249,7 +249,7 @@ func seedDraftBrowserApplication(t *testing.T, runDir string, fixture draftBrows
 	})
 	app := &Application{
 		baseDir: base, dataDir: filepath.Join(base, "data"), logsDir: filepath.Join(base, "logs"),
-		config: &Settings{ConfigName: fixture.Profiles[0].Name, CloseToTray: true},
+		config: &Settings{ConfigName: fixture.Profiles[0].Name},
 		logger: slog.New(logs), logStore: logs, events: NewEventHub(), proxy: proxy,
 	}
 	app.events.current = app.State
@@ -271,7 +271,6 @@ func seedDraftBrowserApplication(t *testing.T, runDir string, fixture draftBrows
 		seed.Profiles = append(seed.Profiles, profile)
 	}
 	for _, err := range []error{
-		app.saveSettingsValue(*app.config),
 		app.saveProfileStore(seed),
 		app.syncCurrentSource(),
 		app.saveCustomRules(context.Background(), []CustomRule{fixture.Rule}),
@@ -279,6 +278,12 @@ func seedDraftBrowserApplication(t *testing.T, runDir string, fixture draftBrows
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Browser fixture listeners are assigned only after seeding. Save the valid
+	// default loopback endpoint here so derived isolated ports cannot be persisted
+	// as an empty listen address; per-suite in-memory config is assigned later.
+	if err := app.saveSettingsValue(*app.config); err != nil {
+		t.Fatal(err)
 	}
 	return app
 }
@@ -347,6 +352,14 @@ func runDraftBrowserNode(t *testing.T, node, script, runDir string, fixture draf
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if os.Getenv("MIHOMOLITE_TEST_BROWSER_TIMEOUT") != "" {
+		timeout, err := time.ParseDuration(os.Getenv("MIHOMOLITE_TEST_BROWSER_TIMEOUT"))
+		if err != nil || timeout < time.Minute || timeout > 15*time.Minute {
+			t.Fatal("MIHOMOLITE_TEST_BROWSER_TIMEOUT must be a Go duration from 1m to 15m")
+		}
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), timeout)
+	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, script)
 	cmd.Dir = runDir

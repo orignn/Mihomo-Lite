@@ -19,9 +19,14 @@ if (-not $WorkspaceRoot) { $WorkspaceRoot = Split-Path -Parent $PSScriptRoot }
 
 function Get-PrepareGeoRelease {
     param([string]$Release)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $uri = 'https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/' + $Release
+    $headers = @{ 'User-Agent' = 'MihomoLite-GeoData'; 'Accept' = 'application/vnd.github+json' }
+    if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        $headers['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN
+    }
     try {
-        $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -ErrorAction Stop -Verbose:$false -Debug:$false
+        $response = Invoke-WebRequest -Uri $uri -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -ErrorAction Stop -Verbose:$false -Debug:$false
         if ($response.StatusCode -ne 200) { throw 'Unexpected metadata status.' }
         $metadata = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
     } catch {

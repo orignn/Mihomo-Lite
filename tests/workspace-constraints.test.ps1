@@ -9,7 +9,8 @@ if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) { $WorkspaceRoot = Split-Path 
 # Fixtures only; never executes either copied launcher, or a mihomo core.
 $workspace = [IO.Path]::GetFullPath($WorkspaceRoot)
 $checker = Join-Path $workspace 'tools/check-workspace.ps1'
-$sourceBinary = Join-Path $workspace 'MihomoLite.exe'
+. (Join-Path $workspace 'tools/workspace-layout.ps1')
+$sourceBinary = Join-Path $workspace (Get-WorkspaceDailyLayout $workspace).binary
 if (-not (Test-Path -LiteralPath $checker -PathType Leaf)) { throw 'Checker script is missing.' }
 if (-not (Test-Path -LiteralPath $sourceBinary -PathType Leaf)) { throw 'A versioned root binary is needed as a read-only fixture source.' }
 $script:RunRoot = Join-Path $workspace ('.cache/tests/build-pipeline-verification/' + [Guid]::NewGuid().ToString('N'))

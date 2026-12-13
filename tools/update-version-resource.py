@@ -3,8 +3,10 @@ Preserve all icons, resource identifiers and language records; require an exclus
 This edits source resources only. Build and promotion remain controlled by build.ps1.
 """
 import argparse
+import os
 import pathlib
 import re
+import stat
 import struct
 
 
@@ -87,7 +89,7 @@ def main():
     if '..' in backup.parts or not backup.is_relative_to(allowed) or backup.exists():
         raise ValueError('Backup must be a new file beneath .cache/tests')
     for candidate in [target, *target.parents, backup, *backup.parents]:
-        if candidate.exists() and (candidate.is_symlink() or candidate.is_junction()):
+        if candidate.exists() and (candidate.is_symlink() or bool(getattr(os.lstat(candidate), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
             raise ValueError('Reparse paths are not allowed')
     original = target.read_bytes()
     machine, count, _, symbol_at, symbols, optional, _ = struct.unpack_from('<HHLLLHH', original)

@@ -93,6 +93,12 @@ func (p *WindowsProxy) Enable(server, bypass string) error {
 	}
 	next := current
 	next.enabled, next.server, next.bypass = 1, server, bypass
+	prevOriginal, prevOwned := p.original, p.owned
+	var prevRecord *proxyRecoveryRecord
+	if p.record != nil {
+		copied := *p.record
+		prevRecord = &copied
+	}
 	original := p.original
 	if original == nil {
 		original = &current
@@ -133,6 +139,15 @@ func (p *WindowsProxy) Enable(server, bypass string) error {
 		return rollback(errors.New("系统代理写入前核验失败"))
 	}
 	if latest != current {
+		p.original = prevOriginal
+		p.owned = prevOwned
+		if p.store != nil {
+			if prevRecord != nil {
+				_ = p.saveRecordLocked(prevRecord)
+			} else {
+				_ = p.saveRecordLocked(nil)
+			}
+		}
 		p.lastError = errProxyOwnership.Error()
 		return errProxyOwnership
 	}

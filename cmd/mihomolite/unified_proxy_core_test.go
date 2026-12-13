@@ -49,10 +49,13 @@ func TestUnifiedProxyNativeProviderFallback(t *testing.T) {
 			if index := strings.Index(payload, "rules:"); index >= 0 {
 				payload = payload[:index]
 			}
-			if err := os.WriteFile(filepath.Join(dir, "provider.yaml"), []byte(payload), 0o600); err != nil {
+			if err := os.MkdirAll(filepath.Join(dir, "providers"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			content := "proxy-providers:\n  SYN-P:\n    type: file\n    path: ./provider.yaml\n    health-check: {enable: false}\n"
+			if err := os.WriteFile(filepath.Join(dir, "providers", "provider.yaml"), []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			content := "proxy-providers:\n  SYN-P:\n    type: file\n    path: ./providers/provider.yaml\n    health-check: {enable: false}\n"
 			if tc.group != "" {
 				content += "proxy-groups:\n  - name: " + tc.group + "\n    type: select\n    use: [SYN-P]\n"
 			}

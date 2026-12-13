@@ -126,7 +126,7 @@ func TestOptimizationsRuleAndSubscriptionBrowser(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/settings" {
-			writeJSON(w, http.StatusOK, map[string]bool{"autoStart": false, "closeToTray": true, "silentStart": false})
+			writeJSON(w, http.StatusOK, map[string]bool{"autoStart": false, "silentStart": false})
 			return
 		}
 		allowed := r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/api/state" || r.URL.Path == "/api/profiles" || r.URL.Path == "/api/rules" || r.URL.Path == "/api/rules/test" || r.URL.Path == "/api/events" || r.URL.Path == "/api/logs" || r.URL.Path == "/api/core-logs")

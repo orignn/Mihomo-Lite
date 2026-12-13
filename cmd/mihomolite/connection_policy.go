@@ -193,7 +193,7 @@ func (a *Application) exhaustConnectionPolicyLocked(message string) {
 func (a *Application) scheduleConnectionPolicyLocked(reason string) {
 	r := &a.connectionPolicy
 	p := a.configuredConnectionPolicyLocked()
-	if !r.wanted || r.exhausted || a.shuttingDown || r.ctx == nil || r.ctx.Err() != nil || r.waiting {
+	if a.connectionMode == connectionModeTun || !r.wanted || r.exhausted || a.shuttingDown || r.ctx == nil || r.ctx.Err() != nil || r.waiting {
 		return
 	}
 	if reason == "crash" && !p.CrashReconnect {
@@ -525,7 +525,7 @@ func decodeRuntimeSettingsPatchStrict(r *http.Request) (RuntimeSettingsPatch, er
 	if err != nil {
 		return patch, err
 	}
-	fields, err := decodeStrictObject(data, map[string]bool{"autoStart": true, "closeToTray": true, "silentStart": true, "ports": true, "connectionPolicy": true})
+	fields, err := decodeStrictObject(data, map[string]bool{"autoStart": true, "silentStart": true, "ports": true, "connectionPolicy": true})
 	if err != nil {
 		return patch, err
 	}
@@ -543,6 +543,12 @@ func decodeRuntimeSettingsPatchStrict(r *http.Request) (RuntimeSettingsPatch, er
 // A manual connect/reconnect establishes intent in the same critical section
 // as begin. Delayed goroutines may consume this token but never create one.
 func (a *Application) beginManualConnectionLocked() (uint64, error) {
+	if a.tunRuleBootstrapCleanupPendingLocked() {
+		return 0, errTunRuleBootstrapPending
+	}
+	if a.tunCleanupUnconfirmed {
+		return 0, errTunCleanup
+	}
 	if err := a.beginLocked(); err != nil {
 		return 0, err
 	}
@@ -556,6 +562,10 @@ func (a *Application) beginManualConnectionLocked() (uint64, error) {
 
 func (a *Application) requestConnect() error {
 	a.mu.Lock()
+	if a.core != nil {
+		a.mu.Unlock()
+		return errors.New("内核已经运行")
+	}
 	generation, err := a.beginManualConnectionLocked()
 	a.mu.Unlock()
 	if err != nil {
@@ -567,6 +577,10 @@ func (a *Application) requestConnect() error {
 
 func (a *Application) requestReconnectPolicy() error {
 	a.mu.Lock()
+	if a.connectionMode == connectionModeTun {
+		a.mu.Unlock()
+		return errors.New("TUN 仅支持手动断开后重新连接")
+	}
 	if a.core == nil {
 		a.mu.Unlock()
 		return errors.New("当前未连接")
@@ -597,7 +611,7 @@ func (a *Application) startManagedCore() error {
 func (a *Application) requestDisconnect() error {
 	a.mu.Lock()
 	r := &a.connectionPolicy
-	if r.disconnectPending {
+	if a.tunSetupRunning || r.disconnectPending {
 		a.mu.Unlock()
 		return nil
 	}
@@ -678,7 +692,7 @@ func (a *Application) completeRequestedDisconnect(ctx context.Context, generatio
 func (a *Application) restartCoreForPolicy(preserve RuntimeConfig) error {
 	a.mu.Lock()
 	generation := a.connectionPolicy.operationGeneration
-	if !a.operation || !a.connectionPolicy.wanted {
+	if a.connectionMode == connectionModeTun || !a.operation || !a.connectionPolicy.wanted {
 		a.mu.Unlock()
 		return errConnectionCancelled
 	}

@@ -70,8 +70,12 @@ foreach ($plan in $plans) { Write-Output ('PLAN [{0}] {1} -> {2}' -f $plan.categ
 Write-Output ('Planned moves: {0}; Apply: {1}' -f $plans.Count, [bool]$Apply)
 if (-not $Apply -or $plans.Count -eq 0) { return }
 if (Test-Path -LiteralPath $archiveRoot) { throw "Archive batch already exists: $archiveRoot; use a new batch." }
-$protected = @('MihomoLite.exe','launcher.json','runtime\mihomo.exe')
-$protectedFiles = @($protected | ForEach-Object { Get-Item -LiteralPath (Join-Path $root $_) -ErrorAction SilentlyContinue }) + @(Get-ChildItem -LiteralPath (Join-Path $root 'data') -Recurse -File -Force)
+. (Join-Path $PSScriptRoot 'workspace-layout.ps1')
+$layout = Get-WorkspaceDailyLayout $root
+Assert-WorkspaceCurrentLayout $root $layout
+$protected = @($layout.binary, ($layout.prefix + 'launcher.json'), $layout.core)
+$protectedFiles = @($protected | ForEach-Object { Get-Item -LiteralPath (Resolve-WithinWorkspace $_) -ErrorAction SilentlyContinue })
+$protectedFiles += @(Get-ChildItem -LiteralPath (Resolve-WithinWorkspace ($layout.prefix + 'data')) -Recurse -File -Force -ErrorAction SilentlyContinue)
 $before = @($protectedFiles | ForEach-Object {
     [pscustomobject]@{ path=$_.FullName.Substring($root.Length + 1).Replace('\','/'); size=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })

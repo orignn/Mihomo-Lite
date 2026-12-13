@@ -3,8 +3,11 @@
 package main
 
 import (
-	"golang.org/x/sys/windows"
+	"errors"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func replaceFile(source, target string) error {
@@ -16,7 +19,21 @@ func replaceFile(source, target string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	flags := uint32(windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH)
+	var lastErr error
+	for i, delay := range []time.Duration{0, 2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond} {
+		if i > 0 {
+			time.Sleep(delay)
+		}
+		lastErr = windows.MoveFileEx(src, dst, flags)
+		if lastErr == nil {
+			return nil
+		}
+		if !errors.Is(lastErr, windows.ERROR_ACCESS_DENIED) && !errors.Is(lastErr, windows.ERROR_SHARING_VIOLATION) {
+			return lastErr
+		}
+	}
+	return lastErr
 }
 
 func hiddenProcessAttrs() *syscall.SysProcAttr {

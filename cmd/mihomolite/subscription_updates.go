@@ -88,11 +88,12 @@ func (a *Application) applyCommittedSubscription(id string) error {
 }
 
 type subscriptionCandidate struct {
-	before      []byte
-	content     []byte
-	traffic     *subscriptionTraffic
-	cache       *subscriptionDownloadCache
-	notModified bool
+	before         []byte
+	content        []byte
+	traffic        *subscriptionTraffic
+	trafficScanned bool
+	cache          *subscriptionDownloadCache
+	notModified    bool
 }
 
 func safeSubscriptionValidationError(err error) error {
@@ -147,17 +148,21 @@ func (a *Application) prepareSubscriptionCandidate(ctx context.Context, profile 
 	if err := ctx.Err(); err != nil {
 		return candidate, err
 	}
+	traffic, trafficScanned := download.Traffic, true
 	if download.NotModified {
 		current, err := os.ReadFile(a.profileContentPath(profile.ID))
 		if err != nil || !bytes.Equal(current, before) {
 			return candidate, &subscriptionFetchError{Kind: "cache"}
 		}
+		if len(download.notModifiedUserinfo) == 0 {
+			traffic, trafficScanned = profile.Traffic, profile.TrafficScanned
+		} else {
+			// A nil result can mean explicit invalid fields; don't restore the
+			// old snapshot or let the legacy node fallback revive them.
+			traffic = parseSubscriptionInfo(strings.Join(download.notModifiedUserinfo, ";"), data)
+		}
 	}
-	traffic := download.Traffic
-	if download.NotModified && traffic == nil {
-		traffic = profile.Traffic
-	}
-	return subscriptionCandidate{before: before, content: data, traffic: traffic, cache: download.cacheForContent(data), notModified: download.NotModified}, nil
+	return subscriptionCandidate{before: before, content: data, traffic: traffic, trafficScanned: trafficScanned, cache: download.cacheForContent(data), notModified: download.NotModified}, nil
 }
 
 func setSubscriptionResult(profile *Profile, at time.Time, status, message string, automatic bool) {
@@ -228,9 +233,7 @@ func (a *Application) refreshSubscriptionAtWithPolicy(ctx context.Context, id, m
 	updated := time.Now()
 	profile := &store.Profiles[index]
 	profile.URL, profile.Traffic = address, candidate.traffic
-	if !candidate.notModified {
-		profile.TrafficScanned = true
-	}
+	profile.TrafficScanned = candidate.trafficScanned
 	profile.UpdatePolicy, profile.DownloadCache = candidateProfile.UpdatePolicy, candidate.cache
 	profile.Size = int64(len(candidate.content))
 	if changed || address != original.URL {
@@ -250,6 +253,7 @@ func (a *Application) refreshSubscriptionAtWithPolicy(ctx context.Context, id, m
 
 	a.mu.Lock()
 	running := a.core != nil
+	tun := running && a.core.tun != nil
 	a.mu.Unlock()
 	pending, pendingErr := os.ReadFile(a.pendingProfilePath())
 	needsApply := !candidate.notModified && original.ID == store.ActiveID && (changed || (pendingErr == nil && strings.TrimSpace(string(pending)) == original.ID))
@@ -294,12 +298,12 @@ func (a *Application) refreshSubscriptionAtWithPolicy(ctx context.Context, id, m
 			return err
 		}
 		if editing {
-			err = a.commitBackupFiles(changes)
+			err = a.commitProfileFiles(changes)
 		} else {
 			err = a.commitSubscriptionFiles(changes)
 		}
 		if err != nil {
-			cause := errors.New("订阅提交未完成；已尝试回退旧数据，未完成事务将保留恢复快照供下次启动恢复")
+			cause := errors.New("订阅提交未完成；已尝试回退旧数据，未完成事务将保留本地恢复日志供下次启动恢复")
 			a.mu.Lock()
 			blocked := a.backupRecoveryBlocked
 			a.mu.Unlock()
@@ -314,6 +318,11 @@ func (a *Application) refreshSubscriptionAtWithPolicy(ctx context.Context, id, m
 
 	// Applying the already committed configuration is distinct from a rejected
 	// URL edit. Never claim old data was retained when only reconnect failed.
+	if needsApply && tun {
+		message = "订阅配置已保存；请手动断开 TUN 并重新连接后应用"
+		setSubscriptionResult(profile, time.Now(), "saved", message, automatic)
+		return a.saveProfileStore(store)
+	}
 	if needsApply {
 		if ctx.Err() != nil {
 			message = "订阅地址及配置已保存，退出中未重连；下次连接时生效"

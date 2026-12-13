@@ -19,6 +19,15 @@ const testProfileYAML = "proxies:\n  - name: direct-test\n    type: direct\n    
 func newProfileTestApp(t *testing.T) *Application {
 	t.Helper()
 	root := mustGetwd(t)
+	appRoot := filepath.Join(root, "app")
+	if appInfo, err := os.Lstat(appRoot); err == nil {
+		if !appInfo.IsDir() || appInfo.Mode()&os.ModeSymlink != 0 {
+			t.Fatal("app fixture directory is not a plain directory")
+		}
+		root = appRoot
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	corePath := filepath.Join(root, "runtime", "mihomo.exe")
 	info, err := os.Stat(corePath)
 	if os.IsNotExist(err) {
@@ -31,18 +40,16 @@ func newProfileTestApp(t *testing.T) *Application {
 		t.Fatal("official mihomo core fixture must be a non-empty regular file")
 	}
 	dir := t.TempDir()
-	if err := os.Symlink(filepath.Join(root, "runtime"), filepath.Join(dir, "runtime")); err != nil {
-		// Windows may require developer mode for symlinks; copy only in tests.
-		if err := os.MkdirAll(filepath.Join(dir, "runtime"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		content, err := os.ReadFile(filepath.Join(mustGetwd(t), "runtime", "mihomo.exe"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "runtime", "mihomo.exe"), content, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	// Only the versioned core is copied; never link the running installation into a test.
+	if err := os.MkdirAll(filepath.Join(dir, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(corePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runtime", "mihomo.exe"), content, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	a := &Application{baseDir: dir, dataDir: filepath.Join(dir, "data"), logsDir: filepath.Join(dir, "logs"), config: &Settings{}}
 	a.logger = slog.New(NewLogStore(100))

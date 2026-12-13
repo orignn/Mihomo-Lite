@@ -75,7 +75,7 @@ func (a *Application) rollbackProfile(id string) error {
 		changes = append(changes, backupFileChange{Path: "@launcher.json", Content: settings})
 	}
 	changes = append(changes, backupFileChange{Path: "profiles.json", Content: append(encoded, '\n')})
-	if err := a.commitBackupFiles(changes); err != nil {
+	if err := a.commitProfileFiles(changes); err != nil {
 		return errors.New("恢复上一版未完成；已尝试恢复原数据，未完成的事务会保留快照供下次启动恢复")
 	}
 	if store.ActiveID == id {

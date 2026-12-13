@@ -19,6 +19,10 @@ on:
         description: 'Leave the manual Release as a draft for review'
         type: boolean
         default: true
+      refresh_resources:
+        description: 'Force new Geo, official components and license evidence (normally reuse verified cache)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,11 +60,30 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      - name: Compute the public resource identity
+        id: resource-key
+        run: |
+          . .\tools\release-resource-cache.ps1
+          $key = Get-ReleaseResourceKey -WorkspaceRoot $PWD.Path
+          "key=$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Restore verified public release resources
+        id: resource-cache
+        if: ${{ !inputs.refresh_resources }}
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/downloads/release-resource-cache
+          key: release-resources-v1-${{ runner.os }}-${{ steps.resource-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: release-resources-v1-${{ runner.os }}-${{ steps.resource-key.outputs.key }}-
+      - name: Reuse pinned Go module downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/toolchain/gomod
+          key: release-gomod-v1-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
       - name: Verify release helpers using isolated synthetic fixtures
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($engine in @('powershell.exe', 'pwsh.exe')) {
-            foreach ($test in @('tests/release-components.test.ps1', 'tests/release-notices.test.ps1', 'tests/ci-release.test.ps1', 'tests/github-release.test.ps1')) {
+            foreach ($test in @('tests/release-components.test.ps1', 'tests/release-notices.test.ps1', 'tests/release-resource-cache.test.ps1', 'tests/ci-release.test.ps1', 'tests/github-release.test.ps1')) {
               & $engine -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PWD $test)
               if ($LASTEXITCODE -ne 0) { throw "Release helper tests failed ($engine): $test" }
             }
@@ -71,9 +94,19 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           SELECTED_COMMIT: ${{ github.sha }}
           SELECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || '' }}
+          RESOURCE_CACHE_MATCH: ${{ steps.resource-cache.outputs.cache-matched-key }}
+          FORCE_RESOURCE_REFRESH: ${{ inputs.refresh_resources && 'true' || 'false' }}
         run: |
-          & .\tools\build-ci-release.ps1 -WorkspaceRoot $PWD.Path -Tag $env:SELECTED_TAG -SourceCommit $env:SELECTED_COMMIT -NodePath (Get-Command node).Source -Refresh
+          $arguments = @{WorkspaceRoot=$PWD.Path; Tag=$env:SELECTED_TAG; SourceCommit=$env:SELECTED_COMMIT; NodePath=(Get-Command node).Source; Build=$true}
+          if (-not $env:RESOURCE_CACHE_MATCH -or $env:FORCE_RESOURCE_REFRESH -eq 'true') { $arguments.Refresh = $true }
+          & .\tools\build-ci-release.ps1 @arguments
           if ($LASTEXITCODE -ne 0) { throw 'Complete release build failed.' }
+      - name: Save completed public resources for later builds
+        if: ${{ !cancelled() && (steps.resource-cache.outputs.cache-matched-key == '' || inputs.refresh_resources) && hashFiles('.cache/downloads/release-resource-cache/**/resources.json') != '' }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/downloads/release-resource-cache
+          key: release-resources-v1-${{ runner.os }}-${{ steps.resource-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Re-verify packaging policy against the adopted build
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PWD 'tests/ci-release-policy.test.ps1')
@@ -87,13 +120,16 @@ jobs:
           retention-days: 7
           compression-level: 0
       - name: Report validation-only build
-        if: github.ref_type != 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.publish_release)
+        if: (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && !inputs.publish_release)
         run: |
           'Verified installation ZIP and fixed upstream sources are available as this run''s Actions artifact. No GitHub Release was created.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
   publish:
     needs: build
-    if: github.repository == 'orignn/Mihomo-Lite' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+    if: github.repository == 'orignn/Mihomo-Lite' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+    concurrency:
+      group: release-publish-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:

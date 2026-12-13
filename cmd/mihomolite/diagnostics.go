@@ -91,6 +91,29 @@ func (a *Application) connectionDiagnostics(ctx context.Context) connectionDiagn
 		return connectionDiagnostics{Busy: true, Reason: "操作进行中，完成后可重新检查。"}
 	}
 	session, cfg, lastPort, failure := a.core, a.runtime, a.lastMixedPort, a.connectionError
+	if a.connectionMode == connectionModeTun {
+		d := a.tunDiagnosticsLocked(session, failure)
+		if !a.tunCleanupAttributeStop || !a.canRecheckTunCleanupLocked() || a.tunCleanupRechecking || ctx.Err() != nil {
+			a.mu.Unlock()
+			return d
+		}
+		id, probe := a.tunCleanupTarget, a.tunMatchProbe
+		a.mu.Unlock()
+		if probe == nil {
+			probe = findTunAdapter
+		}
+		match, err := probe(id, false)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.operation || a.shuttingDown {
+			return connectionDiagnostics{Busy: true, Reason: "操作进行中，完成后可重新检查。"}
+		}
+		d = a.tunDiagnosticsLocked(a.core, a.connectionError)
+		if a.tunCleanupAttributeStop && a.canRecheckTunCleanupLocked() && !a.tunCleanupRechecking && a.tunCleanupTarget == id && ctx.Err() == nil {
+			d.Reason += tunStopAdapterDetail(match, err)
+		}
+		return d
+	}
 	proxy, restorePending, proxyErr := a.proxy.Inspect()
 	a.mu.Unlock()
 
@@ -271,7 +294,13 @@ func (a *Application) handleRestoreProxy(w http.ResponseWriter, _ *http.Request)
 }
 
 func (a *Application) requestProxyRecovery(w http.ResponseWriter, restore bool) {
-	if err := a.begin(); err != nil {
+	a.mu.Lock()
+	err := errors.New("TUN 模式不修改系统代理，请先切回系统代理模式")
+	if a.connectionMode != connectionModeTun {
+		err = a.beginLocked()
+	}
+	a.mu.Unlock()
+	if err != nil {
 		writeJSON(w, http.StatusConflict, errorResponse{Error: err.Error()})
 		return
 	}
@@ -356,6 +385,12 @@ func (a *Application) disconnectForIntent(generation uint64) error {
 func (a *Application) recordDisconnectError(err error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.connectionModeLocked() == connectionModeTun {
+		if err != nil {
+			a.connectionError = err.Error()
+		}
+		return err
+	}
 	a.connectionError = ""
 	if err != nil {
 		a.connectionError = "恢复连接前的系统代理失败: " + err.Error()

@@ -7,9 +7,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const page = fs.readFileSync(path.join(__dirname, '..', 'cmd', 'mihomolite', 'index.go'), 'utf8');
+const page = fs.readFileSync(path.join(__dirname, '..', 'cmd', 'mihomolite', 'single-file.html'), 'utf8');
 const script = page.split('<script>')[1].split('</script>')[0];
-const startup = script.indexOf('loadSettings();setInterval(loadSettings,');
+const startup = script.indexOf('\nstartManagementPage();');
 assert.ok(startup > 0);
 new vm.Script(script);
 
@@ -19,21 +19,43 @@ class Element {
     this.children = [];
     this.style = {};
     this.dataset = {};
+    this.attributes = {};
     this.classList = { toggle() {}, add() {}, remove() {} };
     this.disabled = false;
+    this.open = false;
+    this.parentElement = null;
+    this.listeners = new Map();
+    this.dataset = this.dataset || {};
   }
 
   set textContent(text) {
-    this.text = text;
+    this.text = String(text);
+    for (const child of this.children) if (child && typeof child === 'object') child.parentElement = null;
     this.children = [];
   }
 
+  get textContent() { return (this.text || '') + this.children.map(child => typeof child === 'string' ? child : child.textContent).join(''); }
+
   focus() {}
-  setAttribute(name, value) { this[name] = value; }
-  append(...children) { this.children.push(...children); }
-  appendChild(child) { this.append(child); }
-  querySelectorAll() {
-    return this.children.flatMap(child => child.tag === 'button' ? [child] : child.querySelectorAll());
+  select() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; this.listeners.get('close')?.({}); }
+  contains(element) { return this===element || this.children.some(child => child?.contains?.(element)); }
+  addEventListener(name, callback) { this.listeners ||= new Map(); this.listeners.set(name, callback); }
+  setAttribute(name, value) { this[name] = value; this.attributes[name] = value; }
+  removeAttribute(name) { delete this[name]; delete this.attributes[name]; }
+  append(...children) { for (const child of children) { if (child && typeof child === 'object') child.parentElement = this; this.children.push(child); } }
+  appendChild(child) { this.append(child); return child; }
+
+  closest(selector) { for (let element = this; element; element = element.parentElement) if (selector[0] === '.' && (element.className || '').split(' ').includes(selector.slice(1))) return element; return null; }
+  querySelectorAll(selector = '') {
+    const selectors = selector ? selector.split(',').map(value => value.trim()) : ['button'];
+    return this.children.flatMap(child => {
+      if (!child || typeof child !== 'object') return [];
+      const tokens = value => value.trim().split(/\s+/);
+      const matches = selectors.some(value => { const parts=tokens(value);const matchesToken=(element,token)=>token[0]==='.'?(element.className||'').split(' ').includes(token.slice(1)):element.tag===token;let ancestor=child;if(!matchesToken(ancestor,parts.at(-1)))return false;for(let index=parts.length-2;index>=0;index--){ancestor=ancestor.parentElement;while(ancestor&&!matchesToken(ancestor,parts[index]))ancestor=ancestor.parentElement;if(!ancestor)return false;}return true; });
+      return [...(matches ? [child] : []), ...child.querySelectorAll(selector)];
+    });
   }
 }
 
@@ -54,11 +76,12 @@ function harness(diagnostics, subscription = {}) {
   let finishUpdate;
   const update = new Promise(resolve => { finishUpdate = resolve; });
   const context = vm.createContext({
-    document: { getElementById: get, querySelector: () => null, querySelectorAll: () => [], createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') },
+    TextEncoder,
+    document: { getElementById: get, querySelector: selector => get('profileList').querySelectorAll(selector)[0] || null, querySelectorAll: () => [], createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), createDocumentFragment: () => new Element('fragment') },
     EventSource: class { addEventListener(name, listener) { listeners.set(name, listener); } },
-    setTimeout() {},
-    prompt: () => null,
-    confirm: () => false,
+    setTimeout() {}, clearTimeout() {},
+    prompt: () => assert.fail('Unexpected native prompt'),
+    confirm: () => assert.fail('Unexpected native confirm'),
     fetch: async (route, options = {}) => {
       if (route === '/api/state') {
         const payload = await readState();
@@ -95,19 +118,27 @@ function harness(diagnostics, subscription = {}) {
     listeners.get('state')({ data: JSON.stringify(serverState) });
   };
   emit(false);
-  const buttons = () => get('profileList').querySelectorAll();
+  const buttons = () => get('profileList').querySelectorAll('button');
   const assertDisabled = disabled => {
     assert.ok(buttons().length > 0);
     for (const button of buttons()) assert.equal(button.disabled, disabled, button.text);
   };
-  return { context, get, emit, buttons, assertDisabled, requests, finishUpdate, setStateReader: fn => { readState = fn; } };
+  function answerDialog(label) {
+    assert.equal(get('uiDialog').open, true);
+    const choice = get('uiDialogActions').children.find(item => item.textContent === label);
+    assert.ok(choice, 'Expected dialog action: ' + label);
+    choice.onclick();
+  }
+  return { context, get, emit, buttons, assertDisabled, requests, finishUpdate, answerDialog, setStateReader: fn => { readState = fn; } };
 }
 
 test('subscription update restores all controls when reconnect finishes after the response', async () => {
   const ui = harness();
   await ui.context.loadProfiles();
   ui.assertDisabled(false);
-  const update = ui.buttons().find(button => button.text === '更新').onclick();
+  const button = ui.buttons().find(button => button.text === '更新');
+  const update = button.onclick();
+  assert.equal(button.textContent, '更新中…');assert.equal(button.attributes['aria-busy'], 'true');
   ui.assertDisabled(true);
   ui.emit(true);
   ui.finishUpdate();
@@ -122,7 +153,7 @@ test('a failed subscription shows its result and can be updated again', async ()
   const ui = harness(undefined, { lastUpdate: { at: '2026-11-19T10:00:00Z', status: 'failed', message: '下载失败' } });
   await ui.context.loadProfiles();
   const [card] = ui.get('profileList').children;
-  assert.match(card.children[0].children[3].text, /手动更新.*失败.*下载失败/);
+  assert.match(text(classElement(card, 'subscription-update-status')), /手动更新.*最近更新失败.*下载失败/);
   const retry = ui.buttons().find(button => button.text === '重试更新');
   const result = retry.onclick();
   ui.finishUpdate();
@@ -134,7 +165,7 @@ test('subscription interval starts off and uses the configured hour value', asyn
   const ui = harness();
   await ui.context.loadProfiles();
   const [card] = ui.get('profileList').children;
-  const select = card.children[0].children[4].children[1];
+  const select = classElement(card, 'subscription-schedule').children.find(child => child.tag === 'select');
   assert.equal(select.value, '0');
   select.value = '24';
   const result = select.onchange();
@@ -145,7 +176,8 @@ test('subscription interval starts off and uses the configured hour value', asyn
 
 test('subscription comparison highlights changed lines and all other text stays literal', () => {
   const ui = harness();
-  assert.equal(ui.context.renderSubscriptionDiff('first\nold\nlast', 'first\n<b>new</b>\nadded\nlast'), true);
+  const diff=ui.context.analyzeSubscriptionDiff('first\nold\nlast', 'first\n<b>new</b>\nadded\nlast');
+  assert.equal(diff.added.size, 2);assert.equal(diff.removed.size, 1);ui.context.renderSubscriptionDiff(diff, false);
   const oldLines = ui.get('subscriptionBefore').children[0].children;
   const newLines = ui.get('subscriptionAfter').children[0].children;
   assert.deepEqual(oldLines.map(line => line.className), ['diff-line', 'diff-line diff-removed', 'diff-line']);
@@ -157,7 +189,7 @@ test('cancelled rename and delete keep current buttons usable', async () => {
   const ui = harness();
   await ui.context.loadProfiles();
   for (const label of ['重命名', '删除']) {
-    await ui.buttons().find(button => button.text === label).onclick();
+    const pending=ui.buttons().find(button => button.textContent === label).onclick();ui.answerDialog('取消');await pending;
     ui.assertDisabled(false);
   }
   assert.deepEqual(ui.requests, []);
@@ -200,7 +232,7 @@ test('connection failure opens diagnostics and proxy repair refreshes the checks
   await repair.onclick();
   await new Promise(setImmediate);
   assert.equal(diagnostics.repairs, 1);
-  assert.equal(ui.get('statusText').text, '已连接');
+  assert.equal(ui.get('statusText').text, '系统代理已开启');
   assert.equal(ui.get('diagnosticProxy').dataset.status, 'ok');
 });
 
@@ -213,10 +245,9 @@ for (const [id, route] of [['keepCurrentProxy', '/api/recovery/keep-current-prox
     ui.emit(false, { running: false });
     await ui.context.runDiagnosis();
     let action = ui.get('diagnosticActions').children[0];
-    await action.onclick();
+    const cancel=action.onclick();ui.answerDialog('取消');await cancel;
     assert.equal(ui.requests.length, 0, 'cancel must not send recovery request');
-    ui.context.confirm = () => true;
-    await action.onclick();
+    const accept=action.onclick();ui.answerDialog(id==='keepCurrentProxy'?'放弃旧快照':'结束内核');await accept;
     assert.deepEqual(ui.requests, [{ route, confirm: true }]);
     ui.emit(true, { running: false });
     await ui.context.runDiagnosis();
@@ -232,7 +263,7 @@ const addOperations = {
     return ui.get('confirmSubscription').onclick();
   },
   file(ui) {
-    const file = { size: yaml.length, text: async () => yaml };
+    const file = { name: 'synthetic.yaml', size: yaml.length, text: async () => yaml };
     return ui.get('file').onchange({ target: { files: [file] } });
   },
   paste(ui) {
@@ -274,26 +305,31 @@ for (const [name, add] of Object.entries(addOperations)) {
   });
 }
 
+function descendants(element) { return element.children.flatMap(child => child && typeof child === 'object' ? [child, ...descendants(child)] : []); }
+function text(element) { return [element.text || '', ...element.children.map(child => typeof child === 'string' ? child : text(child))].filter(Boolean).join(' '); }
+function classElement(root, name) { return descendants(root).find(element => (element.className || '').split(' ').includes(name)); }
+
 function subscriptionUIProfile(traffic){return {id:'e'.repeat(64),name:'Synthetic subscription',source:'subscription',url:'https://synthetic.invalid/old?token=synthetic-only',active:true,size:1024,traffic}}
-function usageRow(ui){return ui.get('profileList').children[0].children[0].children.find(child=>child.dataset.kind==='traffic')}
+function usageRow(ui,card=ui.get('profileList').children[0]){return classElement(card,'subscription-traffic')}
+function quotaDetails(ui,card=ui.get('profileList').children[0]){return classElement(usageRow(ui,card),'subscription-details')}
 
 test('subscription quota shows used, remaining, upload, download, expiry and snapshot age without exposing URL',async()=>{
  const profile=subscriptionUIProfile({upload:1024,download:1024,total:8192,expire:1,checkedAt:'2026-11-22T00:00:00Z'});
  const ui=subscriptionFixture({profiles:[profile]});await ui.context.loadProfiles();
- const text=usageRow(ui).textContent;
- assert.match(text,/已用 2.00 KiB/);assert.match(text,/总额 8.00 KiB/);assert.match(text,/剩余 6.00 KiB/);assert.match(text,/上传 1.00 KiB/);assert.match(text,/下载 1.00 KiB/);assert.match(text,/已过期/);assert.match(text,/信息读取/);
- assert.doesNotMatch(ui.get('profileList').children[0].children[0].children.map(el=>el.textContent).join(' '),/synthetic-only|synthetic.invalid/);
+ const content=text(usageRow(ui));
+ assert.match(content,/已用 2.00 KiB/);assert.match(content,/总额 8.00 KiB/);assert.match(content,/剩余 6.00 KiB/);assert.match(content,/上传 1.00 KiB/);assert.match(content,/下载 1.00 KiB/);assert.match(content,/已过期/);assert.match(content,/信息读取/);
+ assert.doesNotMatch(text(ui.get('profileList').children[0]),/synthetic-only|synthetic.invalid/);
 });
 
 for(const [label,traffic,pattern] of [
- ['missing header',undefined,/未知（服务器未提供/],
- ['partial counters',{upload:1,total:100},/已用 未知.*剩余 未知/],
+ ['missing header',undefined,/套餐.*(?:暂不可识别|信息.*未知)/],
+ ['partial counters',{upload:1,total:100},/剩余 未知.*已用 未知/],
  ['invalid counter',{upload:-1,download:2,total:100},/已用 未知/],
- ['unsafe integer',{upload:9007199254740992,download:1,total:9007199254740994},/已用 未知.*总额 未知.*剩余 未知/],
- ['unsafe sum',{upload:Number.MAX_SAFE_INTEGER,download:1,total:Number.MAX_SAFE_INTEGER},/已用 未知.*剩余 未知/],
+ ['unsafe integer',{upload:9007199254740992,download:1,total:9007199254740994},/剩余 未知.*已用 未知.*总额 未知/],
+ ['unsafe sum',{upload:Number.MAX_SAFE_INTEGER,download:1,total:Number.MAX_SAFE_INTEGER},/剩余 未知.*已用 未知/],
  ['zero expiry',{upload:0,download:0,total:0,expire:0},/到期 未知/],
 ]) test('subscription metadata '+label+' stays honest',async()=>{
- const ui=subscriptionFixture({profiles:[subscriptionUIProfile(traffic)]});await ui.context.loadProfiles();assert.match(usageRow(ui).textContent,pattern);
+ const ui=subscriptionFixture({profiles:[subscriptionUIProfile(traffic)]});await ui.context.loadProfiles();assert.match(text(usageRow(ui)),pattern);
 });
 
 test('subscription editor preserves failed input, retries the same ID, and sends the chosen mode',async()=>{
@@ -307,7 +343,7 @@ test('subscription editor preserves failed input, retries the same ID, and sends
  }});
  ui.context.document.querySelector=()=>({value:'proxy'});
  await ui.context.loadProfiles();
- const edit=ui.get('profileList').children[0].children[1].children.find(button=>button.textContent==='修改订阅地址');
+ const edit=policyButton(ui,'修改订阅地址');
  await edit.onclick();
  assert.equal(ui.get('subscriptionURL').value,profile.url);assert.equal(ui.get('subscriptionName').readOnly,true);
  ui.get('subscriptionURL').value='https://synthetic.invalid/new?token=synthetic-next';
@@ -324,7 +360,7 @@ test('cancelled subscription edit clears the token and local profiles have no ed
  ui.context.showSubscriptionForm(profile);ui.get('cancelSubscription').onclick();
  assert.equal(ui.get('subscriptionURL').value,'');assert.equal(ui.get('subscriptionForm').style.display,'none');
  assert.equal(ui.requests.filter(r=>r.method==='POST').length,0);
- assert.ok(ui.get('profileList').children[1].children[1].children.every(button=>button.textContent!=='修改订阅地址'));
+ assert.ok(classElement(ui.get('profileList').children[1],'profile-buttons').children.every(button=>button.textContent!=='修改订阅地址'));
  ui.get('addSubscription').onclick();assert.equal(ui.get('subscriptionName').readOnly,false);assert.equal(ui.get('subscriptionURL').value,'');assert.equal(ui.get('confirmSubscription').textContent,'下载并校验');
 });
 
@@ -336,8 +372,8 @@ function policyUI(profile=subscriptionUIProfile(),options={}){
  ui.context.document.querySelector=selector=>selector==='input[name="downloadMode"]:checked'?radios.find(r=>r.checked):null;
  return {...ui,radios};
 }
-function policyButton(ui,label){return ui.get('profileList').children[0].children[1].children.find(button=>button.textContent===label)}
-function cardText(ui){const visit=el=>[el.textContent,...el.children.flatMap(visit)];return visit(ui.get('profileList')).join(' ')}
+function policyButton(ui,label){return descendants(ui.get('profileList').children[0]).find(button=>button.tag==='button'&&button.textContent===label)}
+function cardText(ui){return text(ui.get('profileList'))}
 
 for(const prefix of ['subscription','subscriptionPolicy'])test(prefix+' download form uses plain labels and hides advanced controls in native details',()=>{
  const start=page.indexOf('<div class="subscription-form" id="'+prefix+'Form"');
@@ -396,24 +432,24 @@ test('collapsed policy controls retain strict mode validation',async()=>{
 
 test('node remaining alone shows an estimated source without inventing usage or a total',async()=>{
  const ui=policyUI(subscriptionUIProfile({remaining:1536,source:'nodes',checkedAt:'2026-11-22T00:00:00Z'}));await ui.context.loadProfiles();
- assert.match(usageRow(ui).textContent,/已用 未知.*总额 未知.*剩余 1.50 KiB/);
- assert.match(usageRow(ui).textContent,/节点提示（估算，GB按1024）/);assert.match(usageRow(ui).textContent,/上传 未知.*下载 未知/);
+ assert.match(text(usageRow(ui)),/剩余 1.50 KiB/);
+ assert.match(text(usageRow(ui)),/节点提示（估算，GB按1024）/);assert.match(text(usageRow(ui)),/上传 未知.*下载 未知/);
 });
 
 test('valid header counters take precedence over derived node used and remaining',async()=>{
  const ui=policyUI(subscriptionUIProfile({upload:1024,download:1024,total:4096,used:9999,remaining:9999,source:'mixed',checkedAt:'2026-11-22T00:00:00Z'}));await ui.context.loadProfiles();
- assert.match(usageRow(ui).textContent,/已用 2.00 KiB.*总额 4.00 KiB.*剩余 2.00 KiB/);assert.match(usageRow(ui).textContent,/响应头优先/);
+ assert.match(text(usageRow(ui)),/剩余 2.00 KiB.*已用 2.00 KiB.*总额 4.00 KiB/);assert.match(text(usageRow(ui)),/响应头优先/);
 });
 
 test('node expiry is a date hint and never presented as a precise timestamp',async()=>{
  const ui=policyUI(subscriptionUIProfile({expireDate:'2028-02-29',source:'nodes',checkedAt:'2026-11-22T00:00:00Z'}));await ui.context.loadProfiles();
- assert.match(usageRow(ui).textContent,/到期 2028-02-29（日期提示，具体时刻未知）/);assert.doesNotMatch(usageRow(ui).textContent,/已过期/);
+ assert.match(text(usageRow(ui)),/到期 2028-02-29（日期提示，具体时刻未知）/);assert.doesNotMatch(text(usageRow(ui)),/已过期/);
  assert.equal(ui.context.validTrafficDate('2027-02-29'),false);assert.equal(ui.context.validTrafficDate('2028-02-30'),false);assert.equal(ui.context.validTrafficDate('<b>2028-02-29</b>'),false);
 });
 
 test('invalid new node fields remain unknown instead of rounding unsafe byte values',async()=>{
  const ui=policyUI(subscriptionUIProfile({used:-1,remaining:Number.MAX_SAFE_INTEGER+1,expireDate:'2026-13-01',source:'nodes'}));await ui.context.loadProfiles();
- assert.match(usageRow(ui).textContent,/已用 未知.*总额 未知.*剩余 未知.*到期 未知/);
+ assert.match(text(usageRow(ui)),/剩余 未知.*到期 未知/);assert.doesNotMatch(text(usageRow(ui)),/已用 未知|总额 未知/);
 });
 
 test('legacy subscriptions and the add form default to auto without enabling automatic updates',async()=>{
@@ -473,9 +509,87 @@ test('busy policy save prevents duplicate requests and unlocks controls only aft
  await ui.get('confirmSubscriptionPolicy').onclick();assert.equal(ui.requests.filter(r=>r.method==='POST').length,1);ui.emit({busy:true});reply({ok:true,json:async()=>({profiles:ui.profiles})});await saving;assert.equal(ui.get('confirmSubscriptionPolicy').disabled,true);ui.emit({busy:false});assert.equal(ui.get('confirmSubscriptionPolicy').disabled,false);assert.equal(ui.get('subscriptionPolicyUA').value,'');
 });
 
+test('OPT023 subscription details preserve their open state across profile rerenders',async()=>{
+ const profile=subscriptionUIProfile({upload:1024,download:2048,total:8192}),ui=subscriptionFixture({profiles:[profile]});await ui.context.loadProfiles();const details=classElement(ui.get('profileList').children[0],'subscription-details');assert.equal(details.open,false);details.open=true;await ui.context.loadProfiles();assert.equal(classElement(ui.get('profileList').children[0],'subscription-details').open,true);
+});
+
+test('OPT023 compact header keeps the selected state without a duplicate subscription badge',async()=>{
+ const profile={...subscriptionUIProfile(),active:true},ui=subscriptionFixture({profiles:[profile]});await ui.context.loadProfiles();const title=classElement(ui.get('profileList').children[0],'profile-title');assert.equal(classElement(title,'profile-type-badge'),undefined);assert.ok(classElement(title,'active'));assert.match(text(classElement(ui.get('profileList').children[0],'profile-subtitle')),/订阅配置/);
+});
+
+test('OPT023 remaining-first summary, honest percentage, and complete default-closed detail structure',async()=>{
+ const profile={...subscriptionUIProfile({upload:1024,download:2048,total:8192,checkedAt:'2026-11-22T00:00:00Z'}),autoUpdateHours:24,lastUpdate:{status:'unchanged',auto:true,at:'2026-11-22T00:15:00Z',message:'内容未变化'},nextUpdateAt:'2026-11-23T00:15:00Z'};const ui=policyUI(profile);await ui.context.loadProfiles();const card=usageRow(ui);
+ const summary=classElement(card,'subscription-numbers');assert.deepEqual(summary.children.map(cell=>cell.className.split(' ').at(-1)),['quota-remaining','quota-used','quota-total']);assert.deepEqual(summary.children.map(cell=>text(cell)),['剩余 5.00 KiB','已用 3.00 KiB 38%','总额 8.00 KiB']);
+ const bar=classElement(card,'subscription-quota-progress');assert.equal(bar.tag,'progress');assert.equal(bar['aria-label'],'已使用套餐流量');assert.equal(bar.value,3072);assert.equal(bar.max,8192);
+ const details=classElement(card,'subscription-details');assert.equal(details.tag,'details');assert.equal(details.open,false);assert.equal(details.children[0].textContent,'订阅详情');
+ const breakdown=classElement(details,'subscription-quota-breakdown');assert.deepEqual(breakdown.children.map(child=>child.tag),['dt','dd','dt','dd','dt','dd','dt','dd','dt','dd']);assert.match(text(breakdown),/上传 1.00 KiB.*下载 2.00 KiB.*信息读取.*数据来源 订阅响应头/);
+ const update=classElement(details,'subscription-update-status');assert.match(text(update),/自动更新.*内容无变化.*内容未变化/);assert.equal(classElement(details,'subscription-schedule').children.find(el=>el.tag==='select').value,'24');assert.equal(ui.requests.filter(r=>r.method==='POST').length,0);
+});
+
+for(const [name,profile,summaryText] of [
+ ['missing data retains schedule access',{...subscriptionUIProfile(),autoUpdateHours:12},/套餐用量与到期信息暂不可识别.*暂无更新记录/],
+ ['saved updates remain accurately labelled',{...subscriptionUIProfile({remaining:2048}),lastUpdate:{status:'saved',at:'2026-11-22T00:15:00Z',message:'candidate saved'}},/最近更新：配置已保存/],
+ ['failed update with empty message stays readable',{...subscriptionUIProfile({remaining:2048}),lastUpdate:{status:'failed',at:'2026-11-22T00:15:00Z'}},/最近更新失败.*现有配置保持不变/],
+])test('OPT023 '+name,async()=>{
+ const ui=policyUI(profile);await ui.context.loadProfiles();const card=ui.get('profileList').children[0];assert.match(text(card),summaryText);assert.ok(classElement(card,'subscription-details'));assert.ok(classElement(card,'subscription-schedule'));assert.doesNotMatch(text(card),/undefined|synthetic-only|synthetic.invalid/);
+});
+
+test('OPT023 subscription more defaults closed and secondary actions stay recursively accessible',async()=>{
+ const profile=subscriptionUIProfile(),local={id:'f'.repeat(64),name:'Synthetic local',source:'local',active:false,size:10};const ui=policyUI(profile,{profiles:[profile,local]});await ui.context.loadProfiles();
+ const [card,localCard]=ui.get('profileList').children,buttons=classElement(card,'profile-buttons'),more=classElement(card,'profile-more');assert.equal(more.tag,'details');assert.equal(more.open,false);assert.equal(more.children[0].tag,'summary');assert.match(more.children[0].innerHTML,/<svg.*aria-hidden="true"/);assert.equal(more.children[0].title,'更多配置操作');assert.equal(more.children[0]['aria-label'],'更多配置操作：'+profile.name);
+ const menu=classElement(more,'profile-more-menu');assert.deepEqual(menu.children.map(button=>button.textContent),['修改订阅地址','订阅下载设置','重命名']);assert.deepEqual(buttons.children.filter(el=>el.tag==='button').map(el=>el.textContent),['更新']);
+ const localMore=classElement(localCard,'profile-more');assert.equal(localMore.tag,'details');assert.equal(localMore.open,false);assert.equal(localMore.children[0]['aria-label'],'更多配置操作：'+local.name);assert.deepEqual(classElement(localCard,'profile-buttons').children.filter(el=>el.tag==='button').map(el=>el.textContent),['切换']);assert.deepEqual(classElement(localMore,'profile-more-menu').children.map(el=>el.textContent),['重命名','删除']);
+ more.open=true;await policyButton(ui,'订阅下载设置').onclick();assert.equal(more.open,false);assert.equal(ui.get('subscriptionPolicyForm').style.display,'block');assert.equal(ui.requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('OPT023 busy update disables nested more actions and schedule without duplicate requests',async()=>{
+ const ui=harness();await ui.context.loadProfiles();const card=ui.get('profileList').children[0],more=classElement(card,'profile-more'),menu=classElement(more,'profile-more-menu'),select=classElement(card,'subscription-schedule').children.find(el=>el.tag==='select');more.open=true;
+ const update=ui.buttons().find(button=>button.textContent==='更新').onclick();ui.assertDisabled(true);assert.equal(select.disabled,true);assert.ok(menu.children.every(el=>el.disabled));
+ await menu.children.find(el=>el.textContent==='修改订阅地址').onclick();assert.equal(more.open,false);assert.notEqual(ui.get('subscriptionForm').style.display,'block');assert.equal(ui.requests.length,1);
+ ui.emit(true);ui.finishUpdate(true);await update;ui.assertDisabled(true);ui.emit(false);ui.assertDisabled(false);const restored=ui.get('profileList').children[0];assert.equal(classElement(restored,'profile-more').open,false);assert.ok(classElement(restored,'profile-more-menu').children.every(el=>!el.disabled));
+});
+
+test('OPT023 failed update restores nested menu actions and retry remains directly accessible',async()=>{
+ const ui=harness(undefined,{lastUpdate:{status:'failed',message:'Synthetic failed download'}});await ui.context.loadProfiles();const retry=ui.buttons().find(el=>el.textContent==='重试更新');assert.equal(classElement(ui.get('profileList').children[0],'profile-buttons').children.includes(retry),true);
+ const updating=retry.onclick();ui.assertDisabled(true);ui.finishUpdate(false);await updating;ui.assertDisabled(false);const card=ui.get('profileList').children[0];assert.equal(classElement(card,'profile-more').open,false);assert.ok(classElement(card,'profile-more-menu').children.every(el=>!el.disabled));assert.equal(classElement(card,'subscription-schedule').children.find(el=>el.tag==='select').disabled,false);
+ assert.match(text(card),/Synthetic failed download/);assert.deepEqual(ui.requests.map(request=>request.action),['update']);
+});
+
+test('OPT044 YAML drop validates a single file before reading; cancelled draft guard does not import', async () => {
+  const ui = subscriptionFixture(); await ui.context.loadProfiles();
+  const section = ui.get('profileSection'), drops = section.listeners.get('drop');
+  const event = (files, types = ['Files']) => ({ dataTransfer: { types, files }, preventDefault() { this.defaultPrevented = true; } });
+  let reads = 0;
+  const file = { name: 'synthetic.YML', size: 10, text: async () => { reads++; return 'mode: rule'; } };
+  const imports = () => ui.requests.filter(request => request.route === '/api/import');
+  const textDrag = event([], ['text/plain']); section.listeners.get('dragover')(textDrag);
+  assert.equal(textDrag.defaultPrevented, undefined);
+  for (const [files, error] of [[[file, file], /一个文件/], [[{ ...file, name: 'wrong.txt' }], /仅支持/], [[{ ...file, size: 4 * 1024 * 1024 + 1 }], /超过 4 MiB/]]) {
+    await drops(event(files)); assert.match(ui.get('toast').textContent, error);
+  }
+  assert.equal(reads, 0); assert.equal(imports().length, 0);
+  ui.context.openYAMLEditor(ui.profiles[0].content, ui.profiles[0].id);
+  ui.get('config').value = 'synthetic unsaved YAML'; ui.get('config').oninput();
+  const cancel = drops(event([file]));
+  assert.equal(ui.get('draftDecision').open, true); assert.equal(reads, 0);
+  await ui.get('draftCancel').onclick(); await cancel;
+  assert.equal(imports().length, 0); assert.equal(ui.get('config').value, 'synthetic unsaved YAML');
+  const accepted = drops(event([file]));
+  await ui.get('draftKeep').onclick(); await accepted;
+  assert.equal(reads, 1); assert.equal(imports().length, 1);
+  assert.deepEqual(JSON.parse(imports()[0].body), { content: 'mode: rule' });
+  assert.equal(ui.context.readDraftStore().yaml[ui.profiles[0].id].content, 'synthetic unsaved YAML');
+});
+
+test('OPT044 encoded JSON size check rejects a raw 4 MiB YAML without widening the API limit', async () => {
+  const ui = subscriptionFixture();
+  await assert.rejects(ui.context.importYAML('x'.repeat(4 * 1024 * 1024)), /配置编码后的请求超过 4 MiB/);
+  assert.equal(ui.requests.length, 0);
+});
+
 test('local profiles have no update-policy action and retry metadata is visible without validator content',async()=>{
  const profile={...subscriptionUIProfile(),autoUpdateHours:6,nextUpdateAt:'2026-11-22T00:15:00Z',updateRetry:{consecutiveFailures:2,retryAt:'2026-11-22T00:15:00Z'}};const local={id:'f'.repeat(64),source:'local',name:'Synthetic local',size:10};const ui=policyUI(profile,{profiles:[profile,local]});await ui.context.loadProfiles();
- assert.match(cardText(ui),/退避重试.*连续自动更新失败 2 次/);assert.ok(ui.get('profileList').children[1].children[1].children.every(button=>button.textContent!=='订阅下载设置'));
+ assert.match(cardText(ui),/退避重试.*连续自动更新失败 2 次/);assert.ok(classElement(ui.get('profileList').children[1],'profile-buttons').children.every(button=>button.textContent!=='订阅下载设置'));
 });
 
 

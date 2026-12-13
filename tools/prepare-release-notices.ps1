@@ -14,6 +14,8 @@ param(
     [string]$GoModCache = '.cache/toolchain/gomod',
     [string]$NoticesManifest = '',
     [switch]$Refresh,
+    [switch]$UseGitTreeContent,
+    [switch]$UseGitArchiveContent,
     [switch]$PassThru
 )
 $ErrorActionPreference = 'Stop'
@@ -168,32 +170,305 @@ function Get-NoticeModuleEvidence($Modules) {
 function Invoke-NoticeGitHub([string]$Url, [switch]$Missing) {
     if (-not $Refresh) { throw 'Network requires explicit Refresh.' }
     if ($Url -cnotmatch '^https://api\.github\.com/repos/(?:MetaCubeX/(?:mihomo|meta-rules-dat)|Zephyruso/zashboard|Loyalsoldier/(?:v2ray-rules-dat|geoip|domain-list-custom)|blackmatrix7/ios_rule_script|xishang0128/rules|XIU2/TrackersListCollection|v2fly/domain-list-community|gfwlist/gfwlist|crazy-max/WindowsSpyBlocker|gaoyifan/china-operator-ip|felixonmars/dnsmasq-china-list)/[A-Za-z0-9._/?=&%+-]+$') { throw 'Only fixed official public GitHub evidence URLs are allowed.' }
-    try {
-        $headers = @{ 'User-Agent' = 'MihomoLite-release-notices'; Accept = 'application/vnd.github+json' }
-        if ($env:GITHUB_TOKEN) { $headers.Authorization = 'Bearer ' + $env:GITHUB_TOKEN }
-        $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -Headers $headers -Verbose:$false -Debug:$false
-        if ($r.StatusCode -ne 200) { throw 'Unexpected GitHub evidence response.' }
-        return ConvertFrom-Json -InputObject $r.Content
-    } catch {
-        $response = Get-NoticeProperty $_.Exception 'Response'
-        if ($Missing -and (Get-NoticeProperty $response 'StatusCode' 0) -eq 404) { return }
-        throw 'Unable to read fixed public GitHub evidence (raw/signed errors suppressed).'
+    $headers = @{ 'User-Agent' = 'MihomoLite-release-notices'; Accept = 'application/vnd.github+json' }
+    if ($env:GITHUB_TOKEN) { $headers.Authorization = 'Bearer ' + $env:GITHUB_TOKEN }
+    # Exactly three attempts at the same fixed URL, only for transport-level faults.
+    $r = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -Headers $headers -Verbose:$false -Debug:$false
+            break
+        } catch {
+            $response = Get-NoticeProperty $_.Exception 'Response'
+            if ($Missing -and (Get-NoticeProperty $response 'StatusCode' 0) -eq 404) { return }
+            if ($attempt -eq 3 -or -not (Test-NoticeTransientTransport $_.Exception)) { throw 'Unable to read fixed public GitHub evidence (raw/signed errors suppressed).' }
+            Start-Sleep -Milliseconds 400
+        }
     }
+    if ($null -eq $r) { throw 'Unable to read fixed public GitHub evidence (raw/signed errors suppressed).' }
+    if ($r.StatusCode -ne 200) { throw 'Unexpected GitHub evidence response.' }
+    return ConvertFrom-Json -InputObject $r.Content
+}
+function Assert-NoticeSource([string]$Repository, [string]$Commit) {
+    if ($Repository -cnotmatch '^(?:MetaCubeX/(?:mihomo|meta-rules-dat)|Zephyruso/zashboard|Loyalsoldier/(?:v2ray-rules-dat|geoip|domain-list-custom)|blackmatrix7/ios_rule_script|xishang0128/rules|XIU2/TrackersListCollection|v2fly/domain-list-community|gfwlist/gfwlist|crazy-max/WindowsSpyBlocker|gaoyifan/china-operator-ip|felixonmars/dnsmasq-china-list)$') { throw 'Only original allowed public evidence repositories are accepted.' }
+    if ($Commit -cnotmatch '^[a-f0-9]{40}$') { throw 'License source must be a fixed full commit.' }
+}
+function Assert-NoticeGitPath($Path) {
+    if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { throw 'Unsafe Git evidence path.' }
+    foreach ($v in $Path.Split('/')) {
+        if ($v -in @('', '.', '..') -or $v -match '[\x00-\x1f\x7f<>:"|?*\\%#]|[. ]$|^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[ .]|$)') { throw 'Unsafe Git evidence path.' }
+    }
+}
+function Get-NoticeRawUrl([string]$Repository, [string]$Commit, [string]$File) {
+    Assert-NoticeSource $Repository $Commit
+    Assert-NoticeGitPath $File
+    $encoded = @($File.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    return 'https://raw.githubusercontent.com/' + $Repository + '/' + $Commit + '/' + $encoded
+}
+function Get-NoticeGitIndex([string]$Repository, [string]$Commit, $Tree = $null) {
+    Assert-NoticeSource $Repository $Commit
+    $key = $Repository + '/' + $Commit
+    if ($script:NoticeGitTrees.ContainsKey($key)) { return $script:NoticeGitTrees[$key] }
+    $url = 'https://api.github.com/repos/' + $Repository + '/git/trees/' + $Commit + '?recursive=1'
+    if ($null -eq $Tree) { $Tree = Invoke-NoticeGitHub $url }
+    $truncated = Get-NoticeProperty $Tree 'truncated'
+    $treeProperty = $Tree.PSObject.Properties['tree']
+    if ($null -eq $treeProperty) { throw 'Upstream license tree must be complete and not truncated.' }
+    $entries = $treeProperty.Value
+    if ($truncated -isnot [bool] -or $truncated -or $entries -isnot [Array]) { throw 'Upstream license tree must be complete and not truncated.' }
+    $index = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $entries) {
+        $path = Get-NoticeProperty $entry 'path'
+        Assert-NoticeGitPath $path
+        if (-not $seen.Add($path)) { throw 'Duplicate Git evidence path.' }
+        $type = Get-NoticeProperty $entry 'type'
+        $sha = Get-NoticeProperty $entry 'sha'
+        if ($type -cnotin @('blob','tree','commit') -or $sha -isnot [string] -or $sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid Git evidence type or SHA.' }
+        if ($type -ceq 'blob') {
+            $size = Get-NoticeProperty $entry 'size'
+            if (($size -isnot [int] -and $size -isnot [long]) -or $size -lt 0) { throw 'Invalid Git blob size.' }
+        }
+        $index.Add($path, $entry)
+    }
+    $result = [pscustomobject]@{ url = $url; entries = $index }
+    $script:NoticeGitTrees[$key] = $result
+    return $result
+}
+function Assert-NoticeRawUrl([string]$Url) {
+    if ($Url -cnotmatch '^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([a-f0-9]{40})/(.+)$') { throw 'Only strict fixed raw.githubusercontent.com evidence URLs are accepted.' }
+    $repo = $Matches[1]; $commit = $Matches[2]; $file = [Uri]::UnescapeDataString($Matches[3])
+    if ((Get-NoticeRawUrl $repo $commit $file) -cne $Url) { throw 'Noncanonical raw evidence URL.' }
+}
+# Request construction is the only mock seam for the raw/archive byte transports.
+function New-NoticePublicRequest([string]$Url) {
+    if (-not $Refresh) { throw 'Network requires explicit Refresh.' }
+    if ($Url -cmatch '^https://raw\.githubusercontent\.com/') {
+        Assert-NoticeRawUrl $Url
+    } elseif ($Url -cnotmatch '^https://(?:github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/archive/[a-f0-9]{40}\.tar\.gz|codeload\.github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/tar.gz/[a-f0-9]{40})$') { throw 'Evidence request left fixed public GitHub hosts.' }
+    $request = [Net.HttpWebRequest]::Create($Url)
+    $request.AllowAutoRedirect = $false; $request.Timeout = 120000; $request.ReadWriteTimeout = 120000
+    $request.UserAgent = 'MihomoLite-release-notices'
+    $request.UseDefaultCredentials = $false; $request.Credentials = $null; $request.PreAuthenticate = $false
+    # GetSystemWebProxy returns a request-local proxy object; never mutate DefaultWebProxy
+    # or global proxy settings, and never send ambient proxy credentials.
+    $request.Proxy = [Net.WebRequest]::GetSystemWebProxy(); $request.Proxy.Credentials = $null
+    return $request
+}
+function Read-NoticeRawBytes([string]$Url, [long]$Size, [string]$SHA) {
+    Assert-NoticeRawUrl $Url
+    if ($Size -le 0 -or $Size -gt 8388608 -or $SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Public evidence text exceeds size limits or has invalid blob SHA/size.' }
+    $request = New-NoticePublicRequest $Url
+    try { $response = $request.GetResponse() } catch { throw 'Unable to read fixed raw public evidence.' }
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw 'Unexpected raw evidence HTTP response; redirects are forbidden.' }
+        if ($response.ContentLength -ge 0 -and $response.ContentLength -ne $Size) { throw 'Raw evidence size mismatch.' }
+        $input = $response.GetResponseStream()
+        $memory = New-Object IO.MemoryStream
+        try {
+            $buffer = New-Object byte[] 65536; $total = 0L
+            while (($n = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $n
+                if ($total -gt 8388608 -or $total -gt $Size) { throw 'Raw evidence size mismatch or exceeds 8 MiB safe limit.' }
+                $memory.Write($buffer, 0, $n)
+            }
+            if ($total -ne $Size) { throw 'Raw evidence size mismatch.' }
+            $bytes = $memory.ToArray()
+        } finally { $memory.Dispose(); $input.Dispose() }
+        $hash = [Security.Cryptography.SHA1]::Create()
+        try {
+            $header = [Text.Encoding]::ASCII.GetBytes('blob ' + $bytes.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]0)
+            [void]$hash.TransformBlock($header, 0, $header.Length, $header, 0)
+            [void]$hash.TransformFinalBlock($bytes, 0, $bytes.Length)
+            $actual = [BitConverter]::ToString($hash.Hash).Replace('-', '').ToLowerInvariant()
+        } finally { $hash.Dispose() }
+        if ($actual -cne $SHA) { throw 'Raw evidence Git blob SHA mismatch.' }
+        return ,$bytes
+    } finally { $response.Dispose() }
+}
+function Test-NoticeTransientTransport([Exception]$Exception) {
+    $transient = $false
+    $transportIo = $false
+    $httpRequestExceptionType = 'System.Net.Http.HttpRequestException' -as [type]
+    for ($e = $Exception; $null -ne $e; $e = $e.InnerException) {
+        if ($e -is [Security.Authentication.AuthenticationException] -or $e -is [Security.SecurityException]) { return $false }
+        if ($e -is [Net.WebException]) {
+            if ($null -ne $e.Response -or $e.Status -in @([Net.WebExceptionStatus]::ProtocolError, [Net.WebExceptionStatus]::TrustFailure, [Net.WebExceptionStatus]::SecureChannelFailure)) { return $false }
+            if ($e.Status -eq [Net.WebExceptionStatus]::Timeout) { $transient = $true }
+        }
+        if ($e -is [Net.Sockets.SocketException]) { $transient = $true }
+        # EOF/aborted reads surface as transport IO faults without any HTTP response.
+        if ($e -is [IO.IOException] -or ($null -ne $httpRequestExceptionType -and $httpRequestExceptionType.IsInstanceOfType($e))) { $transportIo = $true }
+    }
+    return ($transient -or $transportIo)
+}
+function Get-NoticeArchiveResponse([string]$Url) {
+    # Exactly three attempts at the same URL, only before CreateNew/output exists.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $request = New-NoticePublicRequest $Url
+        try { return $request.GetResponse() }
+        catch {
+            if ($attempt -eq 3 -or -not (Test-NoticeTransientTransport $_.Exception)) { throw 'Unable to download fixed public source archive.' }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+function Read-NoticeStreamExactly([IO.Stream]$Stream, [byte[]]$Buffer, [int]$Count) {
+    $offset = 0
+    while ($offset -lt $Count) {
+        $n = $Stream.Read($Buffer, $offset, $Count - $offset)
+        if ($n -le 0) { throw 'Unexpected end of public archive stream.' }
+        $offset += $n
+    }
+}
+function Skip-NoticeStreamBytes([IO.Stream]$Stream, [long]$Count) {
+    $buffer = New-Object byte[] 65536
+    $remaining = $Count
+    while ($remaining -gt 0) {
+        $want = if ($remaining -gt $buffer.Length) { $buffer.Length } else { [int]$remaining }
+        Read-NoticeStreamExactly $Stream $buffer $want
+        $remaining -= $want
+    }
+}
+function Get-NoticeTarString([byte[]]$Header, [int]$Offset, [int]$Length) {
+    $end = $Offset + $Length
+    for ($i = $Offset; $i -lt $end; $i++) { if ($Header[$i] -eq 0) { $end = $i; break } }
+    return [Text.Encoding]::ASCII.GetString($Header, $Offset, $end - $Offset)
+}
+function Get-NoticeBlobSHA([byte[]]$Bytes) {
+    $hash = [Security.Cryptography.SHA1]::Create()
+    try {
+        $header = [Text.Encoding]::ASCII.GetBytes('blob ' + $Bytes.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]0)
+        [void]$hash.TransformBlock($header, 0, $header.Length, $header, 0)
+        [void]$hash.TransformFinalBlock($Bytes, 0, $Bytes.Length)
+        return [BitConverter]::ToString($hash.Hash).Replace('-', '').ToLowerInvariant()
+    } finally { $hash.Dispose() }
+}
+function Get-NoticeArchiveFile([string]$Repository, [string]$Commit) {
+    # One fixed public commit tarball per repository, never from a user configuration or mirror.
+    Assert-NoticeSource $Repository $Commit
+    $key = $Repository + '/' + $Commit
+    if ($script:NoticeArchiveFiles.ContainsKey($key)) { return $script:NoticeArchiveFiles[$key] }
+    $relative = '.cache/tmp/notice-archive-' + ($key -replace '[^A-Za-z0-9._-]', '-') + '.tar.gz'
+    $path = Get-NoticePath $relative -Missing
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $null = Get-NoticePath $relative -Missing
+    # codeload.github.com is GitHub's own archive endpoint and the fixed redirect target;
+    # hitting it directly avoids an unreachable github.com front hop. Identity stays pinned.
+    $uri = 'https://codeload.github.com/' + $Repository + '/tar.gz/' + $Commit
+    $written = $false
+    for ($i = 0; $i -lt 5; $i++) {
+        if ($uri -cnotmatch '^https://(?:github.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/archive/[a-f0-9]{40}.tar.gz|codeload.github.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/tar.gz/[a-f0-9]{40})$') { throw 'Evidence archive redirect left fixed public GitHub hosts.' }
+        $response = Get-NoticeArchiveResponse $uri
+        try {
+            if ([int]$response.StatusCode -in @(301,302,303,307,308)) { $uri = [string]$response.Headers['Location']; continue }
+            if ([int]$response.StatusCode -ne 200) { throw 'Unexpected public evidence archive response.' }
+            if ([IO.File]::Exists($path)) { throw 'Existing public evidence archive must not be overwritten.' }
+            $input = $response.GetResponseStream()
+            $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $buffer = New-Object byte[] 65536; $total = 0L
+                while (($n = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt 268435456) { throw 'Public evidence archive exceeds 256 MiB safe limit.' }
+                    $output.Write($buffer, 0, $n)
+                }
+            } finally { $output.Dispose(); $input.Dispose() }
+            $written = $true
+            break
+        } finally { $response.Dispose() }
+    }
+    if (-not $written) { throw 'Too many public evidence archive redirects.' }
+    $script:NoticeArchiveFiles[$key] = $path
+    return $path
+}
+function Get-NoticeArchiveMemberBytes([string]$ArchivePath, [string]$MemberPath, [long]$Size, [string]$SHA) {
+    Assert-NoticeGitPath $MemberPath
+    if ($Size -le 0 -or $Size -gt 8388608 -or $SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Public evidence text exceeds size limits or has invalid blob SHA/size.' }
+    $file = [IO.File]::OpenRead($ArchivePath)
+    try {
+        $gzip = New-Object IO.Compression.GZipStream($file, [IO.Compression.CompressionMode]::Decompress)
+        try {
+            $header = New-Object byte[] 512
+            while ($true) {
+                $read = 0
+                while ($read -lt 512) {
+                    $n = $gzip.Read($header, $read, 512 - $read)
+                    if ($n -le 0) { break }
+                    $read += $n
+                }
+                if ($read -eq 0) { throw 'Truncated public evidence archive: missing end-of-archive marker.' }
+                if ($read -lt 512) { throw 'Truncated public evidence archive header.' }
+                $zero = $true
+                foreach ($b in $header) { if ($b -ne 0) { $zero = $false; break } }
+                if ($zero) { break }
+                if (($header[124] -band 0x80) -ne 0) { throw 'Unsupported public evidence archive size encoding.' }
+                $sizeText = (Get-NoticeTarString $header 124 12).Trim()
+                if ($sizeText -cnotmatch '^[0-7]+$') { throw 'Invalid public evidence archive member size.' }
+                $entrySize = [Convert]::ToInt64($sizeText, 8)
+                if ($entrySize -lt 0 -or $entrySize -gt 268435456) { throw 'Public evidence archive member size is outside safe limits.' }
+                $name = Get-NoticeTarString $header 0 100
+                $prefix = Get-NoticeTarString $header 345 155
+                $type = $header[156]
+                $full = if ($prefix) { $prefix + '/' + $name } else { $name }
+                $padded = [long]([math]::Ceiling($entrySize / 512.0) * 512)
+                if ($full -ceq $MemberPath) {
+                    if ($type -ne 0 -and $type -ne 48) { throw 'Public evidence archive member is not a regular file.' }
+                    if ($entrySize -ne $Size) { throw 'Public evidence archive member size disagrees with the Git tree.' }
+                    $bytes = New-Object byte[] ([int]$entrySize)
+                    Read-NoticeStreamExactly $gzip $bytes ([int]$entrySize)
+                    Skip-NoticeStreamBytes $gzip ($padded - $entrySize)
+                    if ((Get-NoticeBlobSHA $bytes) -cne $SHA) { throw 'Public evidence archive member Git blob SHA mismatch.' }
+                    return ,$bytes
+                }
+                Skip-NoticeStreamBytes $gzip $padded
+            }
+            return $null
+        } finally { $gzip.Dispose() }
+    } finally { $file.Dispose() }
 }
 function Get-NoticeDocument([string]$Repository, [string]$Commit, [string]$File, [string]$Slug) {
     if ($Commit -cnotmatch '^[a-f0-9]{40}$') { throw 'License source must be a fixed full commit.' }
-    $url = 'https://api.github.com/repos/' + $Repository + '/contents/' + $File + '?ref=' + $Commit
-    $r = Invoke-NoticeGitHub $url -Missing
-    if ($null -eq $r) { return [pscustomobject]@{ repository = $Repository; commit = $Commit; originalPath = $File; url = $url; missing = $true } }
-    if ((Get-NoticeProperty $r 'encoding') -cne 'base64' -or (Get-NoticeProperty $r 'type') -cne 'file' -or (Get-NoticeProperty $r 'path') -cne $File) { throw 'Unexpected public source evidence format.' }
-    try { $bytes = [Convert]::FromBase64String($r.content) } catch { throw 'Malformed public evidence encoding.' }
+    if ($UseGitTreeContent -or $UseGitArchiveContent) {
+        $member = $null
+        if ($UseGitArchiveContent) {
+            Assert-NoticeGitPath $File
+            $url = 'https://github.com/' + $Repository + '/archive/' + $Commit + '.tar.gz'
+            $member = $Repository.Substring($Repository.LastIndexOf('/') + 1) + '-' + $Commit + '/' + $File
+        } else {
+            $url = Get-NoticeRawUrl $Repository $Commit $File
+        }
+        $index = Get-NoticeGitIndex $Repository $Commit
+        if (-not $index.entries.ContainsKey($File)) { return [pscustomobject]@{ repository = $Repository; commit = $Commit; originalPath = $File; url = $url; treeUrl = $index.url; missing = $true } }
+        $entry = $index.entries[$File]
+        if ($entry.type -cne 'blob') { throw 'Requested Git evidence is not a blob.' }
+        if ($UseGitArchiveContent) {
+            $bytes = Get-NoticeArchiveMemberBytes (Get-NoticeArchiveFile $Repository $Commit) $member $entry.size $entry.sha
+            if ($null -eq $bytes) { throw 'Public evidence archive is missing a tree-listed member.' }
+        } else {
+            $bytes = Read-NoticeRawBytes $url $entry.size $entry.sha
+        }
+    } else {
+        $url = 'https://api.github.com/repos/' + $Repository + '/contents/' + $File + '?ref=' + $Commit
+        $r = Invoke-NoticeGitHub $url -Missing
+        if ($null -eq $r) { return [pscustomobject]@{ repository = $Repository; commit = $Commit; originalPath = $File; url = $url; missing = $true } }
+        if ((Get-NoticeProperty $r 'encoding') -cne 'base64' -or (Get-NoticeProperty $r 'type') -cne 'file' -or (Get-NoticeProperty $r 'path') -cne $File) { throw 'Unexpected public source evidence format.' }
+        try { $bytes = [Convert]::FromBase64String($r.content) } catch { throw 'Malformed public evidence encoding.' }
+    }
     if ($bytes.Length -eq 0 -or $bytes.Length -gt 8388608) { throw 'Public evidence text exceeds size limits or is empty.' }
     $name = (Get-NoticeHash ([Text.Encoding]::UTF8.GetBytes($File))).Substring(0, 16) + '.txt'
     if ($File -eq 'LICENSE') { $name = 'LICENSE.txt' }
     elseif ($File -eq 'README.md') { $name = 'README.md' }
     $path = 'LICENSES/' + $Slug + '/' + $name
     Write-NoticeBytes $path $bytes
-    return [pscustomobject]@{ repository = $Repository; commit = $Commit; originalPath = $File; url = $url; path = $path; missing = $false }
+    $document = [pscustomobject]@{ repository = $Repository; commit = $Commit; originalPath = $File; url = $url; path = $path; missing = $false }
+    if ($UseGitTreeContent -or $UseGitArchiveContent) {
+        $document | Add-Member -NotePropertyName treeUrl -NotePropertyValue $index.url
+        $document | Add-Member -NotePropertyName blobSHA -NotePropertyValue $entry.sha
+        $document | Add-Member -NotePropertyName blobSize -NotePropertyValue $entry.size
+        if ($UseGitArchiveContent) { $document | Add-Member -NotePropertyName archiveMember -NotePropertyValue $member }
+    }
+    return $document
 }
 function Save-NoticeArchive([string]$Repository, [string]$Commit, [string]$Component, [string]$Batch) {
     $url = 'https://github.com/' + $Repository + '/archive/' + $Commit + '.tar.gz'
@@ -201,12 +476,12 @@ function Save-NoticeArchive([string]$Repository, [string]$Commit, [string]$Compo
     $p = Get-NoticePath $relative -Missing
     if ([IO.File]::Exists($p)) { throw 'Existing source archive must not be overwritten.' }
     # Only GitHub/codeload redirects, without credentials, can receive this request.
-    $uri = $url
+    # The fetch starts at the fixed codeload archive endpoint; the recorded provenance
+    # URL stays the canonical github.com archive address for this same commit.
+    $uri = 'https://codeload.github.com/' + $Repository + '/tar.gz/' + $Commit
     for ($i = 0; $i -lt 5; $i++) {
         if ($uri -cnotmatch '^https://(?:github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/archive/[a-f0-9]{40}\.tar\.gz|codeload\.github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/tar.gz/[a-f0-9]{40})$') { throw 'Source archive redirect left fixed public GitHub hosts.' }
-        $request = [Net.HttpWebRequest]::Create($uri)
-        $request.AllowAutoRedirect = $false; $request.Timeout = 120000; $request.UserAgent = 'MihomoLite-release-notices'
-        try { $response = $request.GetResponse() } catch { throw 'Unable to download fixed public source archive.' }
+        $response = Get-NoticeArchiveResponse $uri
         try {
             if ([int]$response.StatusCode -in @(301,302,303,307,308)) { $uri = [string]$response.Headers['Location']; continue }
             if ([int]$response.StatusCode -ne 200) { throw 'Unexpected source archive response.' }
@@ -244,6 +519,9 @@ function Assert-NoticeInputPath([string]$Path) {
     if ($Path -cmatch '^\.cache/downloads/release-geodata-[A-Za-z0-9._-]+/(?:provenance\.json|geosite\.dat|geoip\.dat|geosite\.dat\.sha256sum|geoip\.dat\.sha256sum)$') { return }
     throw 'Notice input references a non-public or unapproved workspace path.'
 }
+$script:NoticeGitTrees = @{}
+$script:NoticeArchiveFiles = @{}
+if ($UseGitTreeContent -and $UseGitArchiveContent) { throw '-UseGitTreeContent and -UseGitArchiveContent are mutually exclusive.' }
 $script:NoticeRoot = Get-NoticeRoot $WorkspaceRoot
 if ($ComponentManifest -cnotmatch '^\.cache/downloads/release-components[^/]*/components\.json$') { throw 'ComponentManifest must be a relative release-components batch components.json.' }
 $componentInput = Get-NoticeRecord $ComponentManifest
@@ -334,6 +612,7 @@ foreach ($key in $official.Keys) {
     $docs = @()
     $tree = Invoke-NoticeGitHub ('https://api.github.com/repos/' + $repo + '/git/trees/' + $commit + '?recursive=1')
     if ($tree.truncated) { throw 'Upstream license tree listing was truncated.' }
+    if ($UseGitTreeContent -or $UseGitArchiveContent) { $null = Get-NoticeGitIndex $repo $commit $tree }
     $files = @('LICENSE','NOTICE','COPYING','README.md','go.mod','go.sum')
     foreach ($entry in @($tree.tree)) { if ($entry.type -eq 'blob' -and (Test-NoticeLicenseName ([IO.Path]::GetFileName($entry.path))) -and $entry.path -cnotin $files) { $files += $entry.path } }
     foreach ($file in $files) { $docs += Get-NoticeDocument $repo $commit $file $slug }

@@ -631,7 +631,7 @@ func componentTestApplication(t *testing.T) *Application {
 	t.Helper()
 	m := componentTestManager(t)
 	logs := NewLogStore(10)
-	a := &Application{baseDir: m.root, dataDir: filepath.Join(m.root, "data"), logsDir: filepath.Join(m.root, "logs"), config: &Settings{Listen: "127.0.0.1:17653", CloseToTray: true}, logger: slog.New(logs), logStore: logs, events: NewEventHub(), proxy: httpTestProxy{}, componentUpdates: m}
+	a := &Application{baseDir: m.root, dataDir: filepath.Join(m.root, "data"), logsDir: filepath.Join(m.root, "logs"), config: &Settings{Listen: "127.0.0.1:17653"}, logger: slog.New(logs), logStore: logs, events: NewEventHub(), proxy: httpTestProxy{}, componentUpdates: m}
 	a.events.current = a.State
 	return a
 }

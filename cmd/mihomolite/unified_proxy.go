@@ -147,12 +147,42 @@ func unifiedAdapterType(kind string) string {
 	return kind
 }
 
-func unifiedPatterns(value string) ([]*regexp2.Regexp, error) {
+const (
+	unifiedRegexMaxPatterns  = 64
+	unifiedRegexMaxOps       = 50000
+	unifiedRegexTotalBudget  = 500 * time.Millisecond
+)
+
+type unifiedRegexBudget struct {
+	deadline time.Time
+	patterns int
+	ops      int
+}
+
+func newUnifiedRegexBudget() *unifiedRegexBudget {
+	return &unifiedRegexBudget{deadline: time.Now().Add(unifiedRegexTotalBudget)}
+}
+
+func (b *unifiedRegexBudget) checkDeadline() error {
+	if time.Now().After(b.deadline) {
+		return errors.New("原组过滤总计算超时，无法安全生成统一代理")
+	}
+	return nil
+}
+
+func unifiedPatterns(value string, budget *unifiedRegexBudget) ([]*regexp2.Regexp, error) {
 	if value == "" {
 		return nil, nil
 	}
-	result := make([]*regexp2.Regexp, 0)
-	for _, pattern := range strings.Split(value, string(rune(96))) {
+	parts := strings.Split(value, string(rune(96)))
+	if budget != nil {
+		budget.patterns += len(parts)
+		if budget.patterns > unifiedRegexMaxPatterns {
+			return nil, errors.New("原组过滤表达式数量过多，无法安全生成统一代理")
+		}
+	}
+	result := make([]*regexp2.Regexp, 0, len(parts))
+	for _, pattern := range parts {
 		expression, err := regexp2.Compile(pattern, regexp2.None)
 		if err != nil {
 			return nil, errors.New("原组过滤表达式无效，无法安全生成统一代理")
@@ -163,8 +193,17 @@ func unifiedPatterns(value string) ([]*regexp2.Regexp, error) {
 	return result, nil
 }
 
-func unifiedMatches(patterns []*regexp2.Regexp, name string) (bool, error) {
+func unifiedMatches(patterns []*regexp2.Regexp, name string, budget *unifiedRegexBudget) (bool, error) {
 	for _, pattern := range patterns {
+		if budget != nil {
+			budget.ops++
+			if budget.ops > unifiedRegexMaxOps {
+				return false, errors.New("原组过滤计算量过大，无法安全生成统一代理")
+			}
+			if err := budget.checkDeadline(); err != nil {
+				return false, err
+			}
+		}
 		matched, err := pattern.MatchString(name)
 		if err != nil {
 			return false, errors.New("原组过滤计算超时，无法安全生成统一代理")
@@ -266,16 +305,17 @@ func ensureUnifiedProxy(root *yaml.Node) error {
 		graph[key] = append(graph[key], unifiedProviderDialers(provider)...)
 	}
 	sort.Strings(providerNames)
+	regexBudget := newUnifiedRegexBudget()
 	for _, group := range model.Groups {
 		if group.Name == "" || strings.IndexByte(group.Name, 0) >= 0 || declared[group.Name] {
 			return errors.New("代理节点或分组名称为空/重复，无法生成统一代理")
 		}
 		declared[group.Name] = true
-		filter, err := unifiedPatterns(group.Filter)
+		filter, err := unifiedPatterns(group.Filter, regexBudget)
 		if err != nil {
 			return err
 		}
-		exclude, err := unifiedPatterns(group.ExcludeFilter)
+		exclude, err := unifiedPatterns(group.ExcludeFilter, regexBudget)
 		if err != nil {
 			return err
 		}
@@ -284,7 +324,7 @@ func ensureUnifiedProxy(root *yaml.Node) error {
 			for _, node := range model.Nodes {
 				matches := len(filter) == 0
 				if len(filter) > 0 {
-					matches, err = unifiedMatches(filter, node.Name)
+					matches, err = unifiedMatches(filter, node.Name, regexBudget)
 					if err != nil {
 						return err
 					}
@@ -295,7 +335,7 @@ func ensureUnifiedProxy(root *yaml.Node) error {
 			}
 		}
 		for _, candidate := range candidates {
-			excluded, err := unifiedMatches(exclude, candidate)
+			excluded, err := unifiedMatches(exclude, candidate, regexBudget)
 			if err != nil {
 				return err
 			}

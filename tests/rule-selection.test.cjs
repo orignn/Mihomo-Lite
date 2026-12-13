@@ -23,8 +23,90 @@ test('select all and clear all update row checkboxes immediately', async () => {
  assert.deepEqual(savedRules.map(rule=>rule.enabled),[true,false]);assert.equal(ui.get('rulesError').textContent,'');
 });
 
+test('OPT044 live rule search is non-mutating and moving a filtered rule uses full-list indices', async () => {
+  const source = [
+    { id: 'a', type: 'DOMAIN', value: 'A.example', policy: 'DIRECT', enabled: true },
+    { id: 'b', type: 'PROCESS-NAME', value: 'synthetic.exe', policy: 'DIRECT', enabled: true },
+    { id: 'c', type: 'DOMAIN-SUFFIX', value: 'C.example', policy: 'REJECT', note: 'Synthetic NOTE', enabled: true },
+  ];
+  const ui = fixture({ rules: source });
+  await ui.context.loadRules();
+  const search = ui.get('ruleSearch'), list = ui.get('rulesList');
+  const filter = q => { search.value = q; search.oninput(); };
+  for (const q of [' DoMaIn-SuFfIx ', '域名后缀', 'C.Example', 'rEjEct', 'note']) {
+    filter(q);
+    assert.equal(list.children.length, 1);
+    assert.equal(list.firstChild.dataset.ruleIndex, '2');
+    assert.match(ui.get('ruleSearchStatus').textContent, /1 \/ 3/);
+    assert.equal(ui.get('saveRules').disabled, true);
+  }
+  filter('no match'); assert.match(list.textContent, /没有匹配/);
+  filter('note');
+  const action = label => list.firstChild.children[4].children.find(button => button['aria-label'] === label);
+  action('上移规则').onclick();
+  assert.equal(list.firstChild.dataset.ruleIndex, '1');
+  action('置顶').onclick();
+  assert.equal(list.firstChild.dataset.ruleIndex, '0');
+  assert.equal(action('置顶').disabled, true);
+  filter('');
+  assert.deepEqual(ui.server.rules().map(rule => rule.id), ['a', 'b', 'c']);
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(rules.map(rule=>rule.id))')), ['c', 'a', 'b']);
+  assert.equal(await ui.get('saveRules').onclick(), true);
+  assert.deepEqual(ui.server.rules().map(rule => rule.id), ['c', 'a', 'b']);
+});
+
+test('OPT044 filtered bulk actions never operate on hidden selections', async () => {
+  const ui = fixture({ rules: [
+    { id: 'a', type: 'DOMAIN', value: 'a.example', policy: 'DIRECT', enabled: true },
+    { id: 'b', type: 'DOMAIN', value: 'b.example', policy: 'REJECT', enabled: true },
+  ] });
+  await ui.context.loadRules();
+  const master = ui.get('ruleSelectAll'), search = ui.get('ruleSearch');
+  master.checked = true; master.onchange({ target: master });
+  search.value = 'reject'; search.oninput();
+  assert.equal(master.checked, true);
+  assert.match(ui.get('ruleSelectedCount').textContent, /筛选之外另选 1 条（本次不操作）/);
+  ui.get('bulkDisable').onclick();
+  assert.equal(ui.run('rules[0].enabled'), true);
+  assert.equal(ui.run('rules[1].enabled'), false);
+  const deleting = ui.get('bulkDelete').onclick();
+  assert.match(ui.get('uiDialogMessage').textContent, /删除选中的 1 条/);
+  ui.answerDialog('删除选中'); await deleting;
+  assert.equal(ui.run('rules.length'), 1);
+  assert.equal(ui.run('rules[0].id'), 'a');
+  search.value = ''; search.oninput();
+  assert.equal(ui.get('rulesList').firstChild.firstChild.checked, true);
+});
+
+test('OPT044 dropped JSON uses the same cancel and merge guards as the picker', async () => {
+  const kept = { id: 'a', type: 'DOMAIN', value: 'kept.example', policy: 'DIRECT', enabled: true };
+  const ui = fixture({ rules: [kept] });
+  await ui.tabs[1].onclick();
+  let reads = 0;
+  const file = { name: 'synthetic.JSON', text: async () => { reads++; return JSON.stringify([{ ...kept, value: 'new.example' }]); } };
+  const target = ui.get('rulesView');
+  const event = files => ({ dataTransfer: { types: ['Files'], files }, preventDefault() { this.defaultPrevented = true; } });
+  const drag = event([]);
+  target.listeners.get('dragover')(drag);
+  assert.equal(drag.defaultPrevented, true);
+  assert.equal(target.classList.contains('drag-over'), true);
+  const dropped = event([file]);
+  const cancel = target.listeners.get('drop')(dropped);
+  assert.equal(dropped.defaultPrevented, true);
+  assert.equal(target.classList.contains('drag-over'), false);
+  ui.answerDialog('取消'); await cancel;
+  assert.equal(reads, 0);
+  assert.equal(ui.run('rulesDirty'), false);
+  const merge = target.listeners.get('drop')(event([file]));
+  ui.answerDialog('合并到现有规则'); await merge;
+  assert.equal(reads, 1);
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(rules.map(rule=>rule.value))')), ['kept.example', 'new.example']);
+  assert.notEqual(ui.run('rules[1].id'), kept.id);
+  assert.equal(ui.requests.filter(request => request.method === 'PUT').length, 0);
+});
+
 test('rule tester displays unknown instead of a false miss and names the saved-rule scope', async () => {
- const page = fs.readFileSync(path.join(__dirname, '..', 'cmd', 'mihomolite', 'index.go'), 'utf8');
+ const page = fs.readFileSync(path.join(__dirname, '..', 'cmd', 'mihomolite', 'single-file.html'), 'utf8');
  assert.match(page, /仅使用已保存的启用自定义规则/);
  assert.match(page, /不包含未保存草稿或原 YAML 规则链/);
  const result = { status: 'unknown', uncertainTypes: ['GEOSITE'], missingDatabases: ['GEOSITE'] };

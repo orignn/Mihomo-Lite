@@ -16,6 +16,26 @@ function Assert-Case([bool]$Condition, [string]$Name) {
     if ($Condition) { $script:passed++; Write-Host ('PASS ' + $Name) } else { $script:failed++; Write-Host ('FAIL ' + $Name) }
     $script:results += [ordered]@{ name = $Name; passed = [bool]$Condition }
 }
+# Evaluate the small boolean expression subset used by the actual workflow, not
+# a second copy of the publication policy. DataTable keeps AND above OR, as Actions does.
+function Test-WorkflowCondition([string]$Expression, [string]$Repository, [string]$Event, [string]$Ref, [bool]$Publish, [bool]$Draft) {
+    $refType = if ($Ref.StartsWith('refs/tags/')) { 'tag' } else { 'branch' }
+    $values = @{
+        'github.repository' = "'$Repository'"; 'github.event_name' = "'$Event'"
+        'github.ref_type' = "'$refType'"; 'inputs.publish_release' = [string]$Publish; 'inputs.draft' = [string]$Draft
+    }
+    $formula = [regex]::Replace($Expression, "startsWith\(github[.]ref, '([^']+)'\)", {
+        param($m) [string]$Ref.StartsWith($m.Groups[1].Value, [StringComparison]::OrdinalIgnoreCase)
+    })
+    $formula = [regex]::Replace($formula, '(?:github|inputs)[.][a-z_]+', {
+        param($m)
+        if (-not $values.ContainsKey($m.Value)) { throw ('Unsupported Actions context in condition: ' + $m.Value) }
+        $values[$m.Value]
+    })
+    $formula = $formula.Replace('!=','<>').Replace('==','=').Replace('&&',' AND ').Replace('||',' OR ').Replace('!',' NOT ')
+    $table = New-Object Data.DataTable
+    try { return [bool]$table.Compute($formula, '') } finally { $table.Dispose() }
+}
 function Get-HashBytes([byte[]]$Bytes) { $sha = [Security.Cryptography.SHA256]::Create(); try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() } }
 function Get-HashFile([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function New-TempZip([string]$Path, $Entries) {
@@ -179,6 +199,32 @@ try {
     # process-local fake HTTP transport. No request leaves these isolated drivers.
     # Exercise the actual Actions invocation, including its success check and exit code.
     $workflow=[IO.File]::ReadAllText((Join-Path $repoRoot '.github/workflows/release.yml'))
+    $publishJob = [regex]::Match($workflow, '(?ms)^  publish:\r?\n(?<body>.*?)(?=^  [a-z_-]+:\r?$|\z)').Groups['body'].Value
+    $buildJob = [regex]::Match($workflow, '(?ms)^  build:\r?\n(?<body>.*?)(?=^  [a-z_-]+:\r?$|\z)').Groups['body'].Value
+    $publishIf = [regex]::Match($publishJob, '(?m)^    if: (?<expression>[^\r\n]+)').Groups['expression'].Value
+    $summaryIf = [regex]::Match($buildJob, '(?m)^      - name: Report validation-only build\r?\n        if: (?<expression>[^\r\n]+)').Groups['expression'].Value
+    $draftIf = [regex]::Match($publishJob, '(?m)^          LEAVE_DRAFT: \$\{\{ (?<expression>[^\r\n]+) && ''true'' \|\| ''false'' \}\}').Groups['expression'].Value
+    if (-not $publishIf -or -not $summaryIf -or -not $draftIf) { throw 'Missing workflow publication, validation-summary or draft expression.' }
+    Assert-Case ($buildJob -match '(?m)^      contents: read\r?$' -and $buildJob -notmatch '(?m)^      contents: write\r?$' -and $publishJob -match '(?m)^      contents: write\r?$' -and $publishJob -match '(?m)^    needs: build\r?$') 'Only the gated job after the read-only build has release write permission'
+    Assert-Case ($buildJob -match '(?m)^      - name: Preserve only verified release assets\r?\n        uses: actions/upload-artifact@' -and $publishJob -match '(?m)^            Publish = \$true\r?$' -and $publishJob -match '(?m)^            Draft = \(\$env:LEAVE_DRAFT -eq ''true''\)\r?$') 'Artifact upload is not gated by release intent; the publisher receives the draft choice'
+    foreach ($event in @('push','workflow_dispatch')) {
+        foreach ($ref in @('refs/heads/main','refs/tags/v0.6.18')) {
+            foreach ($publish in @($false,$true)) {
+                foreach ($draft in @($false,$true)) {
+                    $manual = $event -eq 'workflow_dispatch'
+                    $shouldPublish = if ($manual) { $publish } else { $ref -eq 'refs/tags/v0.6.18' }
+                    $context = @('orignn/Mihomo-Lite',$event,$ref,$publish,$draft)
+                    $label = "$event $ref publish=$publish draft=$draft"
+                    Assert-Case ((Test-WorkflowCondition $publishIf @context) -eq $shouldPublish) ("$label write job follows event intent")
+                    Assert-Case ((Test-WorkflowCondition $summaryIf @context) -eq (-not $shouldPublish)) ("$label artifact-only summary follows event intent")
+                    if ($shouldPublish) {
+                        Assert-Case ((Test-WorkflowCondition $draftIf @context) -eq ($manual -and $draft)) ("$label publication keeps the original draft behavior")
+                    }
+                }
+            }
+        }
+    }
+    Assert-Case (-not (Test-WorkflowCondition $publishIf 'fork/Mihomo-Lite' 'workflow_dispatch' 'refs/tags/v0.6.18' $true $false)) 'A fork cannot enter the write job with publish enabled'
     $invocation=[regex]::Match($workflow, '(?ms)^          \$result = & .*?publish-github-release\.ps1 @arguments -PassThru\r?\n.*?^          \$global:LASTEXITCODE = 0\s*$')
     if(-not $invocation.Success){throw 'Missing workflow publisher receipt validation'}
     $workflowInvocation=($invocation.Value -replace '(?m)^          ', '').Replace('.\tools\publish-github-release.ps1', '$Publisher')
@@ -207,6 +253,10 @@ function Invoke-RestMethod {
         $e=New-Object Net.WebException 'Synthetic absence of Release'
         $e | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{StatusCode=404}) -Force
         throw $e
+    }
+    if($Method -eq 'GET' -and $Uri -match '/releases\?per_page=100$'){
+        if($global:GRTestMode -eq 'existing-draft'){return ,@([pscustomobject]@{id=98;tag_name='v0.6.18';draft=$true})}
+        return ,@()
     }
     if($Method -eq 'POST' -and $Uri.EndsWith('/releases')){
         $request=$Body | ConvertFrom-Json

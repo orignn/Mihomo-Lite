@@ -202,3 +202,21 @@ func TestProxyRestoreFailureReportedAndRetriedFromDiagnosis(t *testing.T) {
 		t.Fatalf("retry calls=%d owned=%v", n, owned)
 	}
 }
+
+func TestCoreReadyPollPacing(t *testing.T) {
+	for _, tc := range []struct {
+		elapsed time.Duration
+		want    time.Duration
+	}{
+		{0, 40 * time.Millisecond},
+		{999 * time.Millisecond, 40 * time.Millisecond},
+		{time.Second, 100 * time.Millisecond},
+		{2999 * time.Millisecond, 100 * time.Millisecond},
+		{3 * time.Second, 200 * time.Millisecond},
+		{10 * time.Second, 200 * time.Millisecond},
+	} {
+		if got := coreReadyPollInterval(tc.elapsed); got != tc.want {
+			t.Fatalf("coreReadyPollInterval(%v) = %v, want %v", tc.elapsed, got, tc.want)
+		}
+	}
+}

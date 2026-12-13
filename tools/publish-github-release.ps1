@@ -81,7 +81,7 @@ function Assert-GRZIP([string]$Path, $Manifest) {
 }
 function Invoke-GRApi([string]$Method,[string]$URL,$Body=$null,[string]$File='',[switch]$AllowNotFound) {
     if(-not $Publish){throw 'Release network writes require explicit Publish.'}
-    if($URL -cnotmatch '\Ahttps://(?:api\.github\.com/repos/orignn/Mihomo-Lite/(?:releases(?:/tags/v[0-9]+\.[0-9]+\.[0-9]+|/[0-9]+)?|git/(?:ref/tags/v[0-9]+\.[0-9]+\.[0-9]+|tags/[0-9a-f]{40}))|uploads\.github\.com/repos/orignn/Mihomo-Lite/releases/[0-9]+/assets\?name=[A-Za-z0-9._-]+)\z'){throw 'Untrusted release API location.'}
+    if($URL -cnotmatch '\Ahttps://(?:api\.github\.com/repos/orignn/Mihomo-Lite/(?:releases(?:\?per_page=100|/tags/v[0-9]+\.[0-9]+\.[0-9]+|/[0-9]+)?|git/(?:ref/tags/v[0-9]+\.[0-9]+\.[0-9]+|tags/[0-9a-f]{40}))|uploads\.github\.com/repos/orignn/Mihomo-Lite/releases/[0-9]+/assets\?name=[A-Za-z0-9._-]+)\z'){throw 'Untrusted release API location.'}
     $headers=@{Authorization='Bearer '+$env:GH_TOKEN;Accept='application/vnd.github+json';'User-Agent'='MihomoLite-Release-Publisher';'X-GitHub-Api-Version'='2022-11-28'}
     $request=@{Uri=$URL;Method=$Method;Headers=$headers;MaximumRedirection=0;TimeoutSec=300;ErrorAction='Stop';Verbose=$false;Debug=$false}
     if($File){$request.InFile=$File;$request.ContentType='application/octet-stream'}elseif($null -ne $Body){$request.Body=($Body|ConvertTo-Json -Depth 8 -Compress);$request.ContentType='application/json'}
@@ -120,6 +120,8 @@ $ref=Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/git/ref/tag
 if($ref){$object=$ref.object;for($i=0;$object.type -ceq 'tag' -and $i -lt 5;$i++){$object=(Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/git/tags/'+$object.sha)).object};if($object.type -cne 'commit' -or $object.sha -cne $ExpectedCommit){throw 'Existing tag identifies another commit; no tag will be replaced.'}}
 $existing=Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/releases/tags/'+$tag) -AllowNotFound
 if($existing){throw 'A release with this tag already exists; do not overwrite or automatically retry uploads.'}
+$listedReleases=@(Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/releases?per_page=100'))
+if(@($listedReleases | Where-Object { $_ -and $_.tag_name -ceq $tag }).Count -gt 0){throw 'A draft or published release with this tag already exists; inspect GitHub before retrying.'}
 $release=Invoke-GRApi POST ('https://api.github.com/repos/'+$repository+'/releases') @{tag_name=$tag;target_commitish=$ExpectedCommit;name=('Mihomo Lite '+$tag);body=[IO.File]::ReadAllText((Join-Path $dir 'RELEASE_NOTES.md'));draft=$true;prerelease=$false}
 if(-not(Test-GRSize $release.id) -or $release.tag_name -cne $tag -or $release.draft -cne $true){throw 'Unexpected release creation receipt; inspect GitHub before any retry.'}
 $releaseID=[long]$release.id

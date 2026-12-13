@@ -14,7 +14,6 @@ import (
 type RuntimeSettings struct {
 	ConnectionPolicy     ConnectionPolicy `json:"connectionPolicy"`
 	AutoStart            bool             `json:"autoStart"`
-	CloseToTray          bool             `json:"closeToTray"`
 	SilentStart          bool             `json:"silentStart"`
 	Ports                PortSettings     `json:"ports"`
 	ActivePorts          PortSettings     `json:"activePorts"`
@@ -25,7 +24,6 @@ type RuntimeSettings struct {
 type RuntimeSettingsPatch struct {
 	ConnectionPolicy *ConnectionPolicy `json:"connectionPolicy"`
 	AutoStart        *bool             `json:"autoStart"`
-	CloseToTray      *bool             `json:"closeToTray"`
 	SilentStart      *bool             `json:"silentStart"`
 	Ports            *PortSettings     `json:"ports"` // Replaces the full port preferences object.
 }
@@ -93,7 +91,7 @@ func readAutoStartEnabled() (bool, error) {
 func (a *Application) runtimeSettingsLocked() RuntimeSettings {
 	ports, active := a.configuredPortsLocked(), a.activePortsLocked()
 	policy, _ := normalizeConnectionPolicy(a.config.ConnectionPolicy)
-	return RuntimeSettings{ConnectionPolicy: policy, AutoStart: a.config.AutoStart, CloseToTray: a.config.CloseToTray, SilentStart: a.config.SilentStart,
+	return RuntimeSettings{ConnectionPolicy: policy, AutoStart: a.config.AutoStart, SilentStart: a.config.SilentStart,
 		Ports: ports, ActivePorts: active, PortsRestartRequired: ports != active, PortsApplyAfter: "program-restart"}
 }
 
@@ -135,9 +133,6 @@ func (a *Application) updateRuntimeSettings(patch RuntimeSettingsPatch) (Runtime
 	if patch.AutoStart != nil {
 		next.AutoStart = *patch.AutoStart
 	}
-	if patch.CloseToTray != nil {
-		next.CloseToTray = *patch.CloseToTray
-	}
 	if patch.SilentStart != nil {
 		next.SilentStart = *patch.SilentStart
 	}
@@ -170,26 +165,14 @@ func (a *Application) updateRuntimeSettings(patch RuntimeSettingsPatch) (Runtime
 			return a.runtimeSettingsLocked(), fmt.Errorf("写入开机自启失败: %w", err)
 		}
 	}
-	rollback := func(cause error) (RuntimeSettings, error) {
-		if patch.CloseToTray != nil {
-			if closeErr := setCloseToTray(before.CloseToTray); closeErr != nil {
-				cause = errors.Join(cause, closeErr)
-			}
-		}
+	if err = a.saveSettingsValue(next); err != nil {
+		cause := fmt.Errorf("保存运行设置失败: %w", err)
 		if autoChanged {
 			if regErr := restoreAutoStartRegistration(saved); regErr != nil {
 				cause = errors.Join(cause, regErr)
 			}
 		}
 		return a.runtimeSettingsLocked(), cause
-	}
-	if patch.CloseToTray != nil {
-		if err = setCloseToTray(next.CloseToTray); err != nil {
-			return rollback(err)
-		}
-	}
-	if err = a.saveSettingsValue(next); err != nil {
-		return rollback(fmt.Errorf("保存运行设置失败: %w", err))
 	}
 	*a.config = next
 	if patch.ConnectionPolicy != nil {

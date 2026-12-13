@@ -18,11 +18,12 @@ func loopbackListeners() (map[int][]int, error) {
 	size := uint32(0)
 	var table []byte
 	for attempt := 0; attempt < 4; attempt++ {
-		var ptr uintptr
+		var code uintptr
 		if len(table) > 0 {
-			ptr = uintptr(unsafe.Pointer(&table[0]))
+			code, _, _ = getExtendedTCPTable.Call(uintptr(unsafe.Pointer(&table[0])), uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, ownerPIDListener, 0)
+		} else {
+			code, _, _ = getExtendedTCPTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, ownerPIDListener, 0)
 		}
-		code, _, _ := getExtendedTCPTable.Call(ptr, uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, ownerPIDListener, 0)
 		runtime.KeepAlive(table)
 		switch windows.Errno(code) {
 		case 0:

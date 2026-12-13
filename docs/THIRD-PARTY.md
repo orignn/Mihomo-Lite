@@ -16,6 +16,7 @@ GitHub Actions 生成的完整 ZIP 只从固定、可核验的官方公开来源
 | Zashboard 静态面板 | [Zephyruso/zashboard](https://github.com/Zephyruso/zashboard) 固定 Release | MIT；保留原始版权声明 |
 | GeoIP MetaDB、GeoSite/GeoIP DAT | [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 同一固定 Release 批次 | 发布方许可证 + 其 README 列明的上游数据来源与归属 |
 | GeoLite 数据库元素 | MaxMind GeoLite2 | Creative Commons Attribution-ShareAlike 4.0，须保留 MaxMind 归属 |
+| 启动器内嵌 WebView2 Loader（v0.6.54 起） | [Microsoft.Web.WebView2 1.0.2903.40](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40) 官方 x64 SDK | BSD 三条款；见下文「WebView2 托盘卡片」。不分发 WebView2 Runtime |
 
 完整包内固定包含 THIRD_PARTY_NOTICES.md 与 LICENSES/ 目录，收录上述组件的原始许可证、版权声明、来源说明和 Go 依赖模块随附的 LICENSE/NOTICE 全文。LICENSES/manifest.json 是这些文件的机器可读索引；发布检查会逐条核对索引、ZIP 载荷和摘要清单。
 
@@ -42,6 +43,147 @@ MetaCubeX/meta-rules-dat 在 README 中注明其数据来自多个公开项目�
 ### GPL 对应源码
 
 mihomo 以 GPL v3 发布。发布完整包时，GitHub Release 同时附带与所用 Release 标签一致的固定提交源码归档（Source-core-<commit>.tar.gz 等），并在包内 LICENSES/SOURCE_OFFER.md 中记录仓库、提交、URL、大小与 SHA-256。源码归档是独立 Release 资产，不放入安装 ZIP。
+
+### WebView2 托盘卡片（v0.6.54 起）
+
+Windows x64 启动器内嵌 [Microsoft.Web.WebView2 1.0.2903.40](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40) 官方 SDK 中的 `build/native/x64/WebView2Loader.dll`，不随包附带、安装或下载浏览器运行时。托盘卡片复用计算机上已有的 Evergreen Runtime；缺失或初始化失败时仍可用 Windows 原生菜单。构建只使用仓库固定的加载器，不执行 NuGet 恢复。
+
+| 固定输入 | SHA-256 |
+| --- | --- |
+| `microsoft.web.webview2.1.0.2903.40.nupkg` | `ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74` |
+| [WebView2Loader.dll](<../cmd/mihomolite/assets/webview2/WebView2Loader.dll>)（165,968 B） | `462b36fd1be6ca9f7563466a89e57c41ef4a4def3e0a84fa885d203aea4a3aaf` |
+| [LICENSE.txt](<../cmd/mihomolite/assets/webview2/LICENSE.txt>) | `0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55` |
+| [NOTICE.txt](<../cmd/mihomolite/assets/webview2/NOTICE.txt>) | `106423785c5b7eba0a8e61d1837f2132e9c828e20ad530f565d981c1df60dd90` |
+
+本页随完整 ZIP 分发。以下原文为 SDK 附带的许可与通知，不表示 SDK 内列举的所有其他组件都打入启动器。
+
+<details>
+<summary>Microsoft WebView2 SDK LICENSE.txt</summary>
+
+```text
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+</details>
+
+<details>
+<summary>Microsoft WebView2 SDK NOTICE.txt</summary>
+
+```text
+NOTICES AND INFORMATION
+Do Not Translate or Localize
+
+This software incorporates material from third parties. Microsoft makes certain
+open source code available at https://3rdpartysource.microsoft.com, or you may
+send a check or money order for US $5.00, including the product name, the open
+source component name, and version number, to:
+
+Source Code Compliance Team
+Microsoft Corporation
+One Microsoft Way
+Redmond, WA 98052
+USA
+
+Notwithstanding any other terms, you may reverse engineer this software to the
+extent required to debug changes to any libraries licensed under the GNU Lesser
+General Public License.
+
+----------------------------------------------------------------
+
+Antlr3.Runtime 3.5.2-rc1 - BSD 3-Clause
+
+[The "BSD license"]
+Copyright (c) 2011 The ANTLR Project
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+ 1. Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+ 3. Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+---------------------------------------------------------
+
+---------------------------------------------------------
+
+StringTemplate4 4.0.9-rc1 - BSD 3-Clause
+
+[The "BSD license"]
+Copyright (c) 2011 The ANTLR Project
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+ 1. Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+ 3. Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+---------------------------------------------------------
+```
+
+</details>
 
 ## 不包含什么
 

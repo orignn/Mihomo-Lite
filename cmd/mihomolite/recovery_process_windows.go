@@ -22,6 +22,9 @@ type recoveryProcessIdentity struct {
 
 const recoveryProcessStopWaitMilliseconds = 5000
 
+// Only the isolatedtest build substitutes a mutex for its private proxy backend.
+var acquireApplicationProxyRecoveryGuard = acquireProxyRecoveryGuard
+
 // acquireProxyRecoveryGuard excludes concurrent recovery owners for this Windows
 // account even across desktop sessions. Hold the returned release until exit.
 // The name contains only a fixed product prefix and TokenUser SID, never a path.

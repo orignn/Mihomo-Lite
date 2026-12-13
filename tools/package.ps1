@@ -5,6 +5,7 @@ param(
     [switch]$IncludeLauncherExample,
     [string]$GeoDataRoot,
     [string]$NoticeManifest,
+    [string]$TunBundleRoot,
     [switch]$PassThru
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,53 @@ function Get-PackagePath {
         $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
     return $path
+}
+function Remove-PackageStagedPayload {
+    param(
+        [string]$StageRelative,
+        [string]$PayloadRelative,
+        $PayloadRecords
+    )
+    $payloadDir = Get-PackagePath $PayloadRelative
+    $payloadPrefix = $payloadDir.TrimEnd('\') + '\'
+    $dirsToPrune = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$dirsToPrune.Add($payloadDir)
+    $reclaimedFiles = 0
+    foreach ($record in $PayloadRecords) {
+        if ($record.path -isnot [string] -or -not $record.path.StartsWith('MihomoLite/', [StringComparison]::Ordinal)) {
+            throw "Unexpected staged payload record path: $($record.path)"
+        }
+        $targetRelative = $StageRelative + '/' + $record.path
+        $target = Get-PackagePath $targetRelative
+        if (-not $target.StartsWith($payloadPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Staged payload file escapes payload directory: $targetRelative"
+        }
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw "Expected staged payload file is missing: $targetRelative"
+        }
+        $item = Get-Item -LiteralPath $target -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to delete reparse point in staging payload: $targetRelative"
+        }
+        if (($item.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            [IO.File]::SetAttributes($target, ($item.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
+        [IO.File]::Delete($target)
+        $reclaimedFiles++
+        $cursor = [IO.Path]::GetDirectoryName($target)
+        while ($cursor -and $cursor.StartsWith($payloadPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$dirsToPrune.Add($cursor)
+            $cursor = [IO.Path]::GetDirectoryName($cursor)
+        }
+    }
+    foreach ($dir in @($dirsToPrune | Sort-Object { $_.Length } -Descending)) {
+        $dirRel = $dir.Substring($script:Workspace.Length + 1)
+        $safeDir = Get-PackagePath $dirRel
+        if ([IO.Directory]::Exists($safeDir)) {
+            [IO.Directory]::Delete($safeDir, $false) # empty only; never recursively remove unknown content
+        }
+    }
+    return $reclaimedFiles
 }
 # The notices generator owns trusted origins; package only its explicitly declared text/JSON records.
 # Never enumerate LICENSES to discover packaging inputs (it may contain unrelated private files).
@@ -138,7 +186,7 @@ function Get-PackageNoticeInputs {
     Assert-PackageLicenseIndex $records
     if (-not $seen.Contains('THIRD_PARTY_NOTICES.md')) { throw 'Notice manifest is missing THIRD_PARTY_NOTICES.md.' }
     if (@($records | Where-Object { $_.path -cmatch '^LICENSES/.+\.(txt|md)$' }).Count -eq 0) { throw 'Notice manifest must declare non-empty full license text (.txt or .md).' }
-    if ($notice.sourceArchives -isnot [Array]) { throw 'Notice sourceArchives must be an explicit array.' }
+    if ($notice.sourceArchives -isnot [Array] -or $notice.sourceArchives.Count -eq 0) { throw 'Notice sourceArchives must be a non-empty array.' }
     $sources = @(); $sourceSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $batch = $ManifestPath.Substring(0, $ManifestPath.LastIndexOf('/') + 1)
     foreach ($archive in $notice.sourceArchives) {
@@ -181,6 +229,9 @@ function Get-BinaryProvenance {
     $build = [IO.File]::ReadAllText($buildPath) | ConvertFrom-Json
     if ($build.provenance -ne 'source-build' -or -not $build.sourceVerified -or $build.version -ne $Version -or $build.binary.sha256 -ne $Binary.sha256 -or $build.tests.status -ne 'passed' -or -not $build.sourceManifest) { throw 'Controlled build manifest does not verify this binary.' }
     Assert-PackageInputsUnchanged $build.sourceManifest
+    $recordedCmdFiles = @($build.sourceManifest | Where-Object { ([string]$_.path).StartsWith('cmd/mihomolite/', [StringComparison]::Ordinal) }).Count
+    $currentCmdFiles = @(Get-ChildItem -LiteralPath (Get-PackagePath 'cmd/mihomolite') -Recurse -File -Force).Count
+    if ($recordedCmdFiles -ne $currentCmdFiles) { throw 'cmd/mihomolite file inventory changed after controlled build; rebuild before packaging.' }
     $result.provenance = 'source-build'; $result.sourceVerified = $true; $result.tests = $build.tests; $result.buildManifest = $current.buildManifest
     return $result
 }
@@ -210,10 +261,13 @@ $previousLocation = Get-Location
 $environmentNames = @('GOCACHE','GOMODCACHE','GOPATH','GOENV','GOFLAGS','GOWORK','GOTOOLCHAIN','GOPROXY','GOSUMDB')
 $previousEnvironment = @{}
 foreach ($name in $environmentNames) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
-$metrics = $null; $metricsClock = $null; $activeStage = $null; $stage = $null; $packageReport = $null
+$metrics = $null; $metricsClock = $null; $activeStage = $null; $stage = $null; $packageReport = $null; $promotionLock = $null
 try {
     if (-not (Test-Path -LiteralPath $script:Workspace -PathType Container)) { throw 'WorkspaceRoot does not exist.' }
     Set-Location -LiteralPath $script:Workspace
+    $null = New-PackageDirectory 'archive/promotions'
+    $promotionLock = [IO.File]::Open((Get-PackagePath 'archive/promotions/promotion.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    if (Test-Path -LiteralPath (Get-PackagePath 'archive/promotions/pending.json')) { throw 'Packaging refused: launcher promotion rollback is pending.' }
     . (Get-PackagePath 'tools/build-metrics.ps1')
     . (Get-PackagePath 'tools/release-geodata.ps1')
     $metrics = New-BuildMetrics; $metricsClock = [Diagnostics.Stopwatch]::StartNew()
@@ -223,8 +277,16 @@ try {
     $go = $goCommand.Source
     $env:GOCACHE = New-PackageDirectory '.cache/toolchain/gobuild'; $env:GOMODCACHE = New-PackageDirectory '.cache/toolchain/gomod'; $env:GOPATH = New-PackageDirectory '.cache/toolchain/gopath'
     $env:GOENV = 'off'; $env:GOFLAGS = ''; $env:GOWORK = 'off'; $env:GOTOOLCHAIN = 'local'; $env:GOPROXY = 'off'; $env:GOSUMDB = 'off'
-    $rootBinaryPath = Get-PackagePath 'MihomoLite.exe'
-    $binary = Get-PackageFileRecord $rootBinaryPath 'MihomoLite.exe'
+    . (Get-PackagePath 'tools/workspace-layout.ps1')
+    $layout = Get-WorkspaceDailyLayout $script:Workspace
+    Assert-WorkspaceCurrentLayout $script:Workspace $layout
+    $rootBinaryPath = Get-PackagePath $layout.binary
+    $binary = Get-PackageFileRecord $rootBinaryPath $layout.binary
+    $releaseMirror = $null
+    if ($layout.prefix) {
+        $releaseMirror = Get-PackagePath 'app/release/current.json'
+        if (-not (Test-Path -LiteralPath $releaseMirror -PathType Leaf)) { throw 'Controlled app/ release identity is missing.' }
+    }
     $typesPath = Get-PackagePath 'cmd/mihomolite/types.go'
     $versionMatch = [regex]::Match([IO.File]::ReadAllText($typesPath), '(?m)^const AppVersion = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$')
     if (-not $versionMatch.Success) { throw 'Cannot determine AppVersion from source.' }
@@ -249,13 +311,42 @@ try {
     $noticeInputs = @($noticeSelection.records)
     Write-Host ('Reusing verified local Geo data: ' + $geoSelection.root)
     # Public releases exclude local setup and internal history; ship only public documentation.
-    $fixedInputs = @('MihomoLite.exe','runtime/mihomo.exe','data/geoip.metadb','example.yaml','README.md','docs/DEVELOPMENT.md','docs/RELEASE.md','docs/CHANGELOG.md')
+    $fixedInputs = @('example.yaml','README.md','docs/DEVELOPMENT.md','docs/RELEASE.md','docs/CHANGELOG.md')
     if (Test-Path -LiteralPath (Get-PackagePath 'docs/THIRD-PARTY.md') -PathType Leaf) { $fixedInputs += 'docs/THIRD-PARTY.md' }
-    $uiRoot = Get-PackagePath 'data/ui'
-    if (-not (Test-Path -LiteralPath (Get-PackagePath 'data/ui/index.html') -PathType Leaf)) { throw 'data/ui/index.html is required.' }
-    $uiFiles = @(Get-PackageSafeFiles $uiRoot)
+    $uiRoot = Get-PackagePath ($layout.prefix + 'data/ui')
+    if (-not (Test-Path -LiteralPath (Get-PackagePath ($layout.prefix + 'data/ui/index.html')) -PathType Leaf)) { throw 'data/ui/index.html is required.' }
     $inputRecords = @($fixedInputs | ForEach-Object { Get-PackageFileRecord (Get-PackagePath $_) $_ }) + $geoDataInputs + $noticeInputs
-    $inputRecords += @($uiFiles | ForEach-Object { Get-PackageFileRecord -Path $_ -Relative ($_.Substring($script:Workspace.Length + 1)) })
+    # Only these public materials are read from the daily tree. Payload names are
+    # always relative to the portable ZIP, never to the workspace's app/ prefix.
+    $appInputs = @($layout.binary, $layout.core, ($layout.prefix + 'data/geoip.metadb'))
+    $uiFiles = @(Get-PackageSafeFiles $uiRoot | ForEach-Object { $_.Substring($script:Workspace.Length + 1).Replace('\','/') })
+    $allowedUiExt = @('.html','.htm','.js','.mjs','.cjs','.css','.map','.svg','.png','.ico','.jpg','.jpeg','.webp','.gif','.woff','.woff2','.ttf','.otf','.eot','.webmanifest','.json','.txt','.md','.wasm','.br','.gz')
+    $forbiddenUiNames = @('launcher.json','profiles.json','custom-rules.json','overrides.json','proxy-recovery.dat','core.pid')
+    foreach ($uiRel in $uiFiles) {
+        $uiLeaf = [IO.Path]::GetFileName($uiRel).ToLowerInvariant()
+        $uiExt = [IO.Path]::GetExtension($uiRel).ToLowerInvariant()
+        if ($forbiddenUiNames -contains $uiLeaf -or $allowedUiExt -notcontains $uiExt) {
+            throw "Disallowed file in data/ui for public release packaging: $uiRel"
+        }
+    }
+    $appInputs += $uiFiles
+    foreach ($relative in $appInputs) {
+        $record = Get-PackageFileRecord (Get-PackagePath $relative) $relative
+        $record | Add-Member -NotePropertyName payloadPath -NotePropertyValue $record.path.Substring($layout.prefix.Length)
+        $inputRecords += $record
+    }
+    if ($TunBundleRoot) {
+        $tunRoot = Get-PackagePath $TunBundleRoot
+        if (-not $TunBundleRoot.Replace('\','/').StartsWith('.cache/package/', [StringComparison]::Ordinal)) { throw 'TUN release inputs must be explicit .cache/package files.' }
+        . (Join-Path $PSScriptRoot 'verify-release-tun.ps1')
+        $coreRecord = @($inputRecords | Where-Object path -CEQ $layout.core)[0]
+        Assert-ReleaseTunBundle $tunRoot $version $binary.sha256 $coreRecord.sha256
+        foreach ($name in @('MihomoLite.exe','mihomo.exe','MihomoLite-TUN-Setup.exe','tun-release.json','tun-release.sig')) {
+            $record = Get-PackageFileRecord (Get-PackagePath ($TunBundleRoot + '/' + $name)) ($TunBundleRoot + '/' + $name)
+            $record | Add-Member -NotePropertyName payloadPath -NotePropertyValue ('tun-update/' + $name)
+            $inputRecords += $record
+        }
+    }
     $versionRecord = Get-PackageFileRecord $typesPath 'cmd/mihomolite/types.go'
     Stop-BuildStage $activeStage
     $activeStage = Start-BuildStage $metrics 'stage-payload'
@@ -264,7 +355,7 @@ try {
     $stage = New-PackageDirectory $stageRelative -Exclusive
     $payloadRelative = $stageRelative + '/MihomoLite'
     $payload = New-PackageDirectory $payloadRelative
-    $packageReport = [ordered]@{schemaVersion=1;status='running';buildId=$buildId;geo=[ordered]@{root=$geoSelection.root;source=$geoSelection.source;downloaded=$false};timings=$metrics;artifact=$null;error=$null}
+    $packageReport = [ordered]@{schemaVersion=1;status='running';buildId=$buildId;geo=[ordered]@{root=$geoSelection.root;source=$geoSelection.source;downloaded=$false};timings=$metrics;artifact=$null;stagingPayloadReclaimed=$false;error=$null}
     $payloadRecords = @()
     foreach ($record in $inputRecords) {
         $source = Get-PackagePath $record.path
@@ -280,7 +371,7 @@ try {
     }
     if ($IncludeLauncherExample) {
         $examplePath = Get-PackagePath ($payloadRelative + '/launcher.example.json')
-        Write-PackageJson $examplePath ([ordered]@{listen='127.0.0.1:17653';configName='';autoStart=$false;closeToTray=$true;silentStart=$false})
+        Write-PackageJson $examplePath ([ordered]@{listen='127.0.0.1:17653';configName='';autoStart=$false;silentStart=$false})
         $payloadRecords += Get-PackageFileRecord $examplePath 'MihomoLite/launcher.example.json'
     }
     Stop-BuildStage $activeStage
@@ -346,8 +437,25 @@ try {
     if (Test-Path -LiteralPath $releaseSumPath) { throw 'SHA256SUMS.txt appeared during publication; refusing overwrite.' }
     Copy-Item -LiteralPath $sumPath -Destination $releaseSumPath
     Write-PackageJson (Get-PackagePath 'CURRENT.json') $current
+    if ($releaseMirror) {
+        # Keep v0.6.x component-update protections active beside the portable EXE.
+        # The duplicate is public metadata only, not a second release directory.
+        $mirrorStage = Get-PackagePath ($stageRelative + '/app-release-current.json')
+        $mirrorBackup = Get-PackagePath ($stageRelative + '/app-release-before.json')
+        [IO.File]::Copy((Get-PackagePath 'release/current.json'), $mirrorStage, $false)
+        [IO.File]::Replace($mirrorStage, $releaseMirror, $mirrorBackup)
+        if ((Get-PackageFileRecord $releaseMirror 'app/release/current.json').sha256 -cne (Get-PackageFileRecord (Get-PackagePath 'release/current.json') 'release/current.json').sha256) { throw 'App release identity mirror does not match publication.' }
+    }
     Stop-BuildStage $activeStage; $activeStage = $null
     Complete-BuildMetrics $metrics $metricsClock 'passed'
+    $reclaimedPayloadFiles = 0
+    try {
+        $reclaimedPayloadFiles = Remove-PackageStagedPayload -StageRelative $stageRelative -PayloadRelative $payloadRelative -PayloadRecords $payloadRecords
+        $packageReport.stagingPayloadReclaimed = $true
+    } catch {
+        $packageReport.stagingPayloadReclaimed = $false
+        Write-Warning ('Published package succeeded, but staging payload was retained for inspection (' + $payload + '): ' + $_.Exception.Message)
+    }
     $packageReport.status = 'passed'; $packageReport.artifact = $published
     Write-PackageJson (Join-Path $stage 'package.json') $packageReport
     Write-Host ('Package finished in {0:N2}s' -f ($metrics.durationMs / 1000))
@@ -355,7 +463,8 @@ try {
     Write-Host ('Launcher SHA-256: ' + $binary.sha256)
     Write-Host ('ZIP SHA-256: ' + $artifact.sha256)
     Write-Host ('Provenance: ' + $provenance.provenance + '; sourceVerified=' + $provenance.sourceVerified + '; tests=' + $provenance.tests.status)
-    if ($PassThru) { [pscustomobject]@{artifact=('release/' + $zipName);manifest='release/current.json';report=($stageRelative + '/package.json');geo=$packageReport.geo;timings=$metrics} }
+    if ($packageReport.stagingPayloadReclaimed) { Write-Host ('Staging payload reclaimed ({0} files; current run only).' -f $reclaimedPayloadFiles) }
+    if ($PassThru) { [pscustomobject]@{artifact=('release/' + $zipName);manifest='release/current.json';report=($stageRelative + '/package.json');geo=$packageReport.geo;timings=$metrics;stagingPayloadReclaimed=$packageReport.stagingPayloadReclaimed} }
 } catch {
     if ($metrics) { Stop-BuildStage $activeStage -Status failed; Complete-BuildMetrics $metrics $metricsClock 'failed' }
     if ($stage -and $packageReport) {
@@ -364,6 +473,7 @@ try {
     }
     throw
 } finally {
+    if ($promotionLock) { $promotionLock.Dispose() }
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process') }
     Set-Location -LiteralPath $previousLocation.Path
 }

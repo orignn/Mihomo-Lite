@@ -4,7 +4,11 @@
 
 项目仓库：[orignn/Mihomo-Lite](https://github.com/orignn/Mihomo-Lite)；完整包发布位置：[Releases](https://github.com/orignn/Mihomo-Lite/releases)。**当前仓库提供源码；完整安装包由 GitHub Actions 在推送版本标签或手动运行时构建，只有成功发布后才会出现在 Releases 中。**
 
-当前启动器源码版本为 **v0.6.18**，以 [版本常量](<../cmd/mihomolite/types.go>) 为准。相同语义版本可能对应不同构建，须用 SHA-256 区分；不能仅凭版本号认定两个 EXE 或 ZIP 相同。
+本文对应 **v0.6.58**（OPT-012：TUN 安装／修复；本机手工管理员部署，不包含干净 Windows 自动首装验收）。本地完整包包含绑定本次启动器摘要的签名 TUN 组件和配套公钥；GitHub Actions 当前不提供这组签名材料，因此其 ZIP 不包含 `tun-update/`，也不能自动准备 TUN 组件。安装包内的 TUN 基本约束见 [项目首页常见问题](<../README.md#常见问题>)。版本常量见 [types.go](https://github.com/orignn/Mihomo-Lite/blob/main/cmd/mihomolite/types.go)，本地正式入口及完整包的身份以完成校验后的 [根清单](<../CURRENT.json>) 和 [发布清单](<../release/current.json>) 为准。源码升版、本地采用与 GitHub Release 分别管理。相同语义版本可能对应不同构建，须用 SHA-256 区分；不能仅凭版本号认定两个 EXE 或 ZIP 相同。
+
+**本地采用与打包不会安装、更新或启用受保护的 TUN 组件。** 普通构建、采用、打包和 CI 不发起 UAC 试用，不改变主机路由。系统代理仍为默认模式；手动 IPv4 TUN 是可选试用功能，最低使用约束见 [项目首页](<../README.md#常见问题>)。如要试用，受保护辅助程序须与实际运行的启动器逐字节一致，只认同一构建的 SHA-256，不沿用不匹配的旧辅助程序，不放宽权限或关闭 UAC。准备要求、停试条件和待验收场景见 [源码工作区试用指南（不随包分发）](https://github.com/orignn/Mihomo-Lite/blob/main/docs/OPT-012-TUN-TRIAL.md)。
+
+本机自用的 v0.6.58/v0.6.59 选择管理员手工准备受保护安装器，使用独立核验的三份成功备份保留安装器和同一启动器摘要的 Ed25519 组件组；本机安装核验不等于自动向导验收。自 v0.6.60 候选起，应用内「安装／修复 TUN 组件」向导不再强制要求 Windows Authenticode 商业代码签名证书，只需通过 Ed25519 发行组校验并由用户确认 Windows UAC 即可准备受保护安装器（仍须在授权的干净 Windows 上验收首装、取消、误删恢复与独立连接）。Ed25519 不验证 Windows 发布者，也不消除 SmartScreen 提示；默认未配置发布公钥的构建仍拒绝自动安装。见 [TUN 准备指南](<OPT-012-TUN-SETUP.md>)。
 
 ## 1. 区分源码构建与正式工作区
 
@@ -14,7 +18,7 @@
 | 已准备完整公开资源的正式工作区，明确采用新构建 | `.\tools\build-release.ps1 -Publish` | 进程/本地 Geo 预检、回归、构建、提升正式入口、白名单打包及集中检查 |
 | 已采用并有完整受控构建身份的正式入口，只打包 | `.\tools\build-release.ps1 -PackageOnly` | 不重复构建/回归；从正式入口打包并核验 |
 
-入口见 [build-release.ps1](<../tools/build-release.ps1>)。`-Publish` 是本地维护操作，**不会创建 GitHub Release，也不会提交、推送或上传文件**。不要把它当作干净克隆的一键安装命令；缺少运行组件、公开数据库或完整发布输入时，不能生成完整包。
+已迁移的本地工作区从 `app/` 读取日常入口及其白名单资源；根清单仍是 `CURRENT.json`。`app/release/current.json` 只用于日常入口识别受控发布，不含 ZIP、不入包。独立 CI 准备区与便携 ZIP 的内部布局不变。`-Publish` 是本地维护操作，**不会创建 GitHub Release，也不会提交、推送或上传文件**。不要把它当作干净克隆的一键安装命令；缺少运行组件、公开数据库或完整发布输入时，不能生成完整包。
 
 正式包应在与日常安装分开的专用工作区准备。不得复制用户配置、订阅或私有数据库来补齐输入，也不应在日常运行区执行资源准备。Go 与 Node 的安装、离线依赖缓存准备详见 [开发指南](<DEVELOPMENT.md>)。
 
@@ -33,7 +37,7 @@
 流程要点：
 
 1. Actions 固定到具体提交版本，构建阶段只有只读权限；发布阶段才临时具有本仓库 contents:write。
-2. 依次执行 Geo 双 DAT 准备（同一固定 Release 批次）、内核/面板/MetaDB 组件准备、第三方许可材料生成，全部按固定 Release ID、资产摘要与大小校验，不接受任意 URL。
+2. 优先恢复与资源准备脚本、依赖锁和项目许可证匹配的公开资源缓存，复用 Geo 双 DAT、官方内核/面板/MetaDB、第三方许可材料及固定提交源码归档；缓存缺失或手动勾选 `refresh_resources` 时才显式刷新。命中后仍校验来源、摘要、许可输入和全部载荷，不接受任意 URL。
 3. 执行完整默认回归与受控构建；打包脚本按白名单组装 ZIP，拒绝私有路径，并把 THIRD_PARTY_NOTICES.md、LICENSES 全文与索引写入包内。
 4. 构建产物只保留 ZIP、摘要清单、发布清单、Release 说明、Release 摘要与固定提交的上游源码归档。
 5. 发布阶段再次校验每个资产哈希、ZIP 全部载荷、许可索引和摘要清单；已存在同标签 Release 时直接失败，不覆盖、不自动重试。
@@ -53,6 +57,23 @@ git push origin v0.6.19
 ~~~
 
 标签必须与源码版本常量完全一致，不能只改标签冒充新版。发布后核对 Release 资产与 RELEASE_SHA256SUMS.txt；失败时先看 draft 与 Actions 日志，不重复推送同标签。
+
+### 独立发布目录复用资源
+
+[独立发布入口](<../tools/build-ci-release.ps1>) 不再把实际构建与每次联网刷新绑在一起。无开关仍只预检；已有资源缓存时使用 `-Build`，首次准备或主动更新时使用 `-Refresh`。
+
+~~~powershell
+# 首次在干净发布目录准备资源并构建，保存公开资源缓存
+.\tools\build-ci-release.ps1 -WorkspaceRoot 'C:\release\source-a' -ResourceCacheRoot 'C:\release\.cache\downloads\release-resource-cache' -Refresh
+# 下次用新的干净源码目录构建，复用同一缓存
+.\tools\build-ci-release.ps1 -WorkspaceRoot 'C:\release\source-b' -ResourceCacheRoot 'C:\release\.cache\downloads\release-resource-cache' -Build
+~~~
+
+默认缓存位于所调用脚本所在工作区的 `.cache/downloads/release-resource-cache`；跨目录复用时建议明确指定同一个绝对 `-ResourceCacheRoot`，且它必须在 `.cache/downloads/` 内。只缓存白名单公开资源，不读取日常安装的数据、订阅、日志或设置。资源准备成功后、编译前即保存不可变批次，因此编译失败不会导致资源准备结果丢失；重试仍用新的干净发布目录。
+
+缓存键不包含启动器版本、应用源码或界面，因此只修改应用不会重复下载或研究许可证；资源准备脚本、Go 依赖锁或项目 LICENSE 变化则要求重新准备。缓存缺失会明确提示运行一次 `-Refresh`，不会偷偷联网；摘要损坏、路径异常或许可输入不匹配直接失败。现有普通构建、打包入口仍不联网。Go 模块按原锁定下载/核验流程准备，Actions 单独缓存模块下载；资源命中不承诺全流程零网络。
+
+GitHub Actions 自动持久化上述公开资源与 Go 模块缓存；手动运行默认关闭 `refresh_resources`，需要更新数据库、组件或许可快照时才勾选。缓存保留不代表数据库永远最新，维护者仍须按实际发布需求更新；缓存不是免除上游更新义务的依据。
 
 Geo 数据更新频率较高，GeoLite 还要求新版发布后 30 天内淘汰旧库。建议每次正式发布前确认使用的是当前批次，并让旧版本安装包随新版本发布而下架或仅保留源码说明；具体义务见 [第三方许可说明](<THIRD-PARTY.md>)。
 
@@ -115,6 +136,8 @@ geoip.dat.sha256sum
 
 该流程重新受控构建，不直接提升隔离测试 EXE。默认回归失败、跳过整套测试或构建元信息不符时不能提升；旧入口和旧发布产物按受控流程保留，禁止覆盖同名不同来源的包。
 
+提升会先把旧启动器和旧根清单保存在 `archive/promotions/<事务标识>/`，再切换并校验两者的摘要。若自动回滚受文件占用等原因阻断，先释放占用、保留归档与 `archive/promotions/pending.json`，然后重试同一条 `-Publish` 命令恢复前态。存在待恢复事务时，单独打包会拒绝执行；完成提升不等于完成打包。
+
 如正式入口已采用，且源码、工具与构建身份未变化，只需打包一次：
 
 ~~~powershell
@@ -133,14 +156,14 @@ geoip.dat.sha256sum
 .\tools\check-workspace.ps1 -RequireGeoData -VerifyPayload
 ~~~
 
-检查正式入口、源码版本资源、本地根/发布清单、ZIP 内启动器及载荷 SHA-256、摘要清单与双 DAT 规则。缺文件、空数据库、摘要不一致或载荷超出白名单时停止，不靠语义版本相同放行；不要手工删改 ZIP 后继续沿用旧摘要。
+检查正式入口、源码版本资源、本地根/发布清单、ZIP 内启动器及载荷 SHA-256、摘要清单与双 DAT 规则。缺文件、空数据库、摘要不一致或载荷超出白名单时停止，不靠语义版本相同放行；不要手工删改 ZIP 后继续沿用旧摘要。源码已有较新候选、仅核验既有正式部署时，可运行 `.\tools\check-workspace.ps1 -VerifyAdoptedRelease -RequireGeoData -VerifyPayload`。该模式仍验证 EXE 版本、哈希、发布清单与全部载荷，但不证明候选已采用，不能用于发布新包。
 
 发布前还需单独审核：
 
 - 源码与 ZIP 是不同公开对象。源码提交不包含运行组件、用户数据、缓存、归档或本地构建身份；完整包只上传审核后的白名单资产及其摘要。
 - 包内说明采用 [README](<../README.md>)、[开发指南](<DEVELOPMENT.md>)、[发布指南](<RELEASE.md>)、[精简更新记录](<CHANGELOG.md>)，公开文档相互链接应可用；原本地维护/采用/诊断历史不进入公开包。源码导航链接在 GitHub 仓库中查看，完整包不必附带源码。
 - 不包含真实订阅 URL、完整用户 YAML、配置列表、自定义规则、API 密钥、代理恢复记录、备份、日志、浏览器资料或私有数据库。
-- 发布说明列出启动器/组件版本、资产 SHA-256、实际执行的测试与跳过项。`sourceVerified` 只表示受控构建对应源码，不表示所有真实节点、Windows 系统代理、重启/断电及原生窗口场景已验收。
+- 发布说明列出启动器/组件版本、资产 SHA-256、实际执行的测试与跳过项。`sourceVerified` 只表示受控构建对应源码，不表示所有真实节点、Windows 系统代理、重启/断电及原生窗口场景已验收，也不证明手动 TUN 的 UAC、驱动或路由已验收。
 - 当前本地已有的历史包不会因文档或流程维护而自动重打；历史身份记录不追溯改写。本地打包与 GitHub 上传是两件事：正式资产由 Actions 工作流在通过全部校验后上传，维护者不手工覆盖已有 Release。
 
 **本地核验成功不等于完成 GitHub 发布。** 只有工作流发布成功后，完整安装包才会出现在 [Releases](https://github.com/orignn/Mihomo-Lite/releases)；在此之前用户只能获取源码，不应把 GitHub 自动生成的 Source code 压缩包当作安装包。未配置完整包资源或第三方许可材料不齐时，工作流会失败关闭，不生成安装包。
