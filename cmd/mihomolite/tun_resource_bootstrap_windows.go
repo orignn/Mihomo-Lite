@@ -413,8 +413,13 @@ func tunResourceContextError(ctx context.Context) error {
 }
 
 func (a *Application) prepareTunResources(ctx context.Context, content []byte) ([]byte, error) {
-	if err := checkTunLauncherPrivilege(); err != nil {
-		return nil, err
+	a.mu.Lock()
+	fakeBackend := a.tunStart != nil
+	a.mu.Unlock()
+	if !fakeBackend {
+		if err := checkTunLauncherPrivilege(); err != nil {
+			return nil, err
+		}
 	}
 	return a.prepareTunResourcesWithBootstrap(ctx, content, a.fetchTunRuleResource, startNativeTunRuleBootstrap)
 }
