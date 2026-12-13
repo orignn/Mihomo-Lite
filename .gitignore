@@ -32,9 +32,6 @@ __pycache__/
 !/docs/RELEASE.md
 !/docs/CHANGELOG.md
 !/docs/THIRD-PARTY.md
-!/docs/OPT-012-TUN-TRIAL.md
-!/docs/OPT-012-TUN-SETUP.md
-!/docs/OPT-012-TUN-COMPATIBILITY.md
 /docs/TUN-RELEASE-SIGNING.md
 
 # Generated release licensing materials (prepared only in clean release workspaces)

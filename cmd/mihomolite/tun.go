@@ -80,16 +80,19 @@ func (a *Application) handleConnectionMode(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *Application) startTunCore(ctx context.Context) (startErr error) {
-	if err := checkTunLauncherPrivilege(); err != nil {
-		return err
-	}
 	a.mu.Lock()
+	start := a.tunStart
+	if start == nil {
+		if err := checkTunLauncherPrivilege(); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
 	if a.core != nil {
 		a.mu.Unlock()
 		return errors.New("内核已经运行")
 	}
 	a.connectionError, a.tunCleanupNote = "", ""
-	start := a.tunStart
 	a.mu.Unlock()
 	defer func() {
 		if startErr != nil && !errors.Is(startErr, errConnectionCancelled) {

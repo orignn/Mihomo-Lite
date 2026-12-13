@@ -52,7 +52,6 @@ Mihomo Lite 将 [mihomo](https://github.com/MetaCubeX/mihomo) 内核、[Zashboar
 
 - **安装与权限**：在首页点击「安装／修复 TUN 组件」通过 UAC 准备受保护组件（主启动器无需管理员权限、无常驻服务），安装后保持断开，上网需另点「连接 TUN」。当前 GitHub Actions 构建包暂不含配套签名 TUN 组件。
 - **行为边界**：不修改 Windows 系统代理、不自动重连、不提供全局断网保护，下次启动默认回到系统代理；断开后会在后台确认网卡清理，也可在「连接诊断」手动复查。
-- **详细说明**：见 [TUN 安装指南](<docs/OPT-012-TUN-SETUP.md>)。
 
 ---
 
