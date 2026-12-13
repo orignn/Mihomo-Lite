@@ -1,0 +1,2 @@
+# Preserve byte-exact test fixtures regardless of Git core.autocrlf on Windows.
+* -text
