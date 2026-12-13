@@ -62,8 +62,13 @@ Write-Json (Join-Path $payload 'LICENSES/manifest.json') ([ordered]@{schemaVersi
 $noticeFiles = @('THIRD_PARTY_NOTICES.md','LICENSES/manifest.json' | ForEach-Object { Get-Record (Join-Path $payload $_) $_ }) + $licenseRecords
 $noticeRelative = '.cache/downloads/release-notices-synthetic/notices.json'
 New-Item -ItemType Directory -Path (Join-Path $payload '.cache/downloads/release-notices-synthetic') -Force | Out-Null
+$archiveRelative = '.cache/downloads/release-notices-synthetic/mhCore-source-' + ('a' * 40) + '.tar.gz'
+$archivePath = Join-Path $payload $archiveRelative
+[IO.File]::WriteAllText($archivePath, 'SYNTHETIC PUBLIC SOURCE ARCHIVE; NOT AN ACTUAL ARCHIVE')
+$archiveRecord = Get-Record $archivePath $archiveRelative
+$archiveRecord.component='mhCore'; $archiveRecord.repository='MetaCubeX/mihomo'; $archiveRecord.commit='a' * 40; $archiveRecord.url='https://github.com/MetaCubeX/mihomo/archive/' + ('a' * 40) + '.tar.gz'
 $noticePath = Join-Path $payload $noticeRelative
-$noticeData = [ordered]@{schemaVersion=1;status='verified-ready';redistributionReady=$true;records=$noticeFiles;sourceArchives=@();scope='synthetic-fixture-only'}
+$noticeData = [ordered]@{schemaVersion=1;status='verified-ready';redistributionReady=$true;records=$noticeFiles;sourceArchives=@($archiveRecord);scope='synthetic-fixture-only'}
 Write-Json $noticePath $noticeData
 $script:Workspace = $payload
 $selection = Get-PackageNoticeInputs $noticeRelative
@@ -93,14 +98,11 @@ $noticeData.records = $noticeFiles; $noticeData.status = 'redistribution-blocked
 Assert-Throws { Get-PackageNoticeInputs $noticeRelative } 'verified-ready' 'Packaging rejects blocked redistribution evidence'
 $noticeData.status = 'verified-ready'; Write-Json $noticePath $noticeData
 # Source archives are immutable public batch inputs, not installation ZIP records.
-$archiveRelative = '.cache/downloads/release-notices-synthetic/mhCore-source-' + ('a' * 40) + '.tar.gz'
-$archivePath = Join-Path $payload $archiveRelative
-[IO.File]::WriteAllText($archivePath, 'SYNTHETIC PUBLIC SOURCE ARCHIVE; NOT AN ACTUAL ARCHIVE')
-$archiveRecord = Get-Record $archivePath $archiveRelative
-$archiveRecord.component='mhCore'; $archiveRecord.repository='MetaCubeX/mihomo'; $archiveRecord.commit='a' * 40; $archiveRecord.url='https://github.com/MetaCubeX/mihomo/archive/' + ('a' * 40) + '.tar.gz'
-$noticeData.sourceArchives = @($archiveRecord); Write-Json $noticePath $noticeData
 $selected = Get-PackageNoticeInputs $noticeRelative
 Assert-True ($selected.sourceArchives.Count -eq 1 -and $selected.records.Count -eq 4) 'Public source archives are verified separately, never copied to ZIP inputs'
+$noticeData.sourceArchives = @(); Write-Json $noticePath $noticeData
+Assert-Throws { Get-PackageNoticeInputs $noticeRelative } 'non-empty array' 'Empty sourceArchives array is rejected before packaging'
+$noticeData.sourceArchives = @($archiveRecord); Write-Json $noticePath $noticeData
 $archiveRecord.sha256 = '0' * 64; Write-Json $noticePath $noticeData
 Assert-Throws { Get-PackageNoticeInputs $noticeRelative } 'source archive SHA-256/size mismatch' 'Fake source archive SHA is rejected before packaging'
 $archiveRecord.sha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -110,7 +112,7 @@ foreach ($badSource in @('launcher.json','data/private.zip','.cache/tests/privat
 }
 $archiveRecord.path=$archiveRelative; $archiveRecord.repository='attacker/private'; Write-Json $noticePath $noticeData
 Assert-Throws { Get-PackageNoticeInputs $noticeRelative } 'unapproved upstream' 'Source archive upstream identities are whitelisted'
-$archiveRecord.repository='MetaCubeX/mihomo'; $noticeData.sourceArchives=@(); Write-Json $noticePath $noticeData
+$archiveRecord.repository='MetaCubeX/mihomo'; $noticeData.sourceArchives=@($archiveRecord); Write-Json $noticePath $noticeData
 $noticeDescriptor = Get-Record $noticePath $noticeRelative
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -136,7 +138,7 @@ function New-Case([switch]$Legacy) {
     $artifact = Get-Record $zip $zipName
     $current = [ordered]@{schemaVersion=1;version=$version;buildId=($version+'-'+$binaryRecord.sha256.Substring(0,12));binary=$binaryRecord;provenance='adopted-existing-binary';sourceVerified=$false;release=[ordered]@{path=('release/'+$zipName);sha256=$artifact.sha256;manifest='release/current.json'};recordedAt=[DateTimeOffset]::UtcNow.ToString('o')}
     $manifest = [ordered]@{schemaVersion=1;version=$version;buildId=$current.buildId;binary=[ordered]@{path='MihomoLite/MihomoLite.exe';sha256=$binaryRecord.sha256;size=$binaryRecord.size};artifact=$artifact;files=$files;provenance='adopted-existing-binary';sourceVerified=$false;createdAt=$current.recordedAt}
-    if (-not $Legacy) { $current.release.releaseNoticePolicy=1; $current.release.noticeManifest=$noticeDescriptor; $manifest.releaseNoticePolicy=1; $manifest.noticeManifest=$noticeDescriptor; $manifest.noticeFiles=@($noticeFiles | ForEach-Object { [ordered]@{path=$_.path;sha256=$_.sha256;size=$_.size} }); $manifest.sourceArchives=@() }
+    if (-not $Legacy) { $current.release.releaseNoticePolicy=1; $current.release.noticeManifest=$noticeDescriptor; $manifest.releaseNoticePolicy=1; $manifest.noticeManifest=$noticeDescriptor; $manifest.noticeFiles=@($noticeFiles | ForEach-Object { [ordered]@{path=$_.path;sha256=$_.sha256;size=$_.size} }); $manifest.sourceArchives=@($archiveRecord) }
     $case = [pscustomobject]@{fixture=$fixture;zip=$zip;current=$current;manifest=$manifest}
     Save-Case $case
     return $case
