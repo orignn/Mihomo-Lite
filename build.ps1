@@ -86,6 +86,65 @@ function Invoke-CheckedNative {
     } finally { $ErrorActionPreference = $oldPreference }
     if ($code -ne 0) { throw "Native command failed (exit $code): $Executable $($Arguments -join ' ')" }
 }
+function Write-GoTestFailureLog {
+    param([string]$Path, [int]$MaxLines = 200)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $failedTests = New-Object 'System.Collections.Generic.HashSet[string]'
+    $outputByTest = @{}
+    $packageLines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try {
+            $event = $line | ConvertFrom-Json
+        } catch {
+            $packageLines.Add($line)
+            continue
+        }
+        if ($event.Test) {
+            if ($event.Action -eq 'output' -and $null -ne $event.Output) {
+                if (-not $outputByTest.ContainsKey($event.Test)) {
+                    $outputByTest[$event.Test] = New-Object 'System.Collections.Generic.List[string]'
+                }
+                $outputByTest[$event.Test].Add(([string]$event.Output).TrimEnd("`r","`n"))
+            } elseif ($event.Action -eq 'fail') {
+                $null = $failedTests.Add([string]$event.Test)
+            }
+        } elseif ($event.Action -eq 'output' -and $null -ne $event.Output) {
+            $text = ([string]$event.Output).TrimEnd("`r","`n")
+            if ($text -and $text -notmatch '^(PASS|ok\s+)') { $packageLines.Add($text) }
+        }
+    }
+    $printed = 0
+    if ($failedTests.Count -gt 0) {
+        $sorted = @($failedTests | Sort-Object)
+        Write-Host ('Failed Go tests ({0}): {1}' -f $sorted.Count, ($sorted -join ', '))
+        foreach ($name in $sorted) {
+            if ($outputByTest.ContainsKey($name)) {
+                foreach ($outLine in $outputByTest[$name]) {
+                    if ($printed -ge $MaxLines) { Write-Host '... (failure output truncated)'; return }
+                    Write-Host $outLine
+                    $printed++
+                }
+            }
+        }
+    } elseif ($packageLines.Count -gt 0) {
+        Write-Host 'Go test package output:'
+        foreach ($outLine in $packageLines) {
+            if ($printed -ge $MaxLines) { Write-Host '... (failure output truncated)'; return }
+            Write-Host $outLine
+            $printed++
+        }
+    }
+}
+function Write-NodeTestFailureLog {
+    param([string]$Path, [int]$MaxLines = 120)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $lines = @([IO.File]::ReadLines($Path))
+    if ($lines.Count -eq 0) { return }
+    $start = [math]::Max(0, $lines.Count - $MaxLines)
+    Write-Host ("Node test failure tail ({0}):" -f [IO.Path]::GetFileName($Path))
+    for ($k = $start; $k -lt $lines.Count; $k++) { Write-Host $lines[$k] }
+}
 function Assert-ReleaseBuildInfo {
     param([string[]]$Info)
     $text = $Info -join "`n"
@@ -277,7 +336,12 @@ try {
                 $activeStage = Start-BuildStage $metrics $entry.name
                 if ($i -eq 0) {
                     $goLog = Join-Path $output 'go-test.jsonl'
-                    Invoke-CheckedNative $go @('test','-json','./cmd/mihomolite') $goLog -Quiet
+                    try {
+                        Invoke-CheckedNative $go @('test','-json','./cmd/mihomolite') $goLog -Quiet
+                    } catch {
+                        Write-GoTestFailureLog $goLog
+                        throw
+                    }
                     $summary = Get-GoRegressionSummary $goLog
                     $manifest.tests.summary.go = $summary
                     $summaryText = 'Go: {0} top-level PASS, {1} subtests PASS, {2} top-level SKIP; package {3:N3}s; cached={4}' -f $summary.topLevelPassed,$summary.subtestsPassed,$summary.topLevelSkipped,$summary.elapsedSeconds,$summary.cached
@@ -285,7 +349,12 @@ try {
                     Write-Host $summaryText
                 } else {
                     $nodeLog = Join-Path $output ('node-test-' + $i + '.log')
-                    Invoke-CheckedNative $node @('--test','--test-reporter=tap',$entry.name) $nodeLog -Quiet
+                    try {
+                        Invoke-CheckedNative $node @('--test','--test-reporter=tap',$entry.name) $nodeLog -Quiet
+                    } catch {
+                        Write-NodeTestFailureLog $nodeLog
+                        throw
+                    }
                     $summary = Get-NodeRegressionSummary $nodeLog
                     $summary.name = $entry.name
                     $manifest.tests.summary.node += $summary
