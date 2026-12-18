@@ -145,6 +145,7 @@ func runTunOwnedCoreResources(i *tunInstall, pipe, parent windows.Handle, adapte
 		inputDone <- err
 	}()
 	var luid uint64
+	var guid string
 	var ready bool
 	startedAt := time.Now()
 	startup := startedAt.Add(33 * time.Second)
@@ -198,6 +199,9 @@ func runTunOwnedCoreResources(i *tunInstall, pipe, parent windows.Handle, adapte
 				code = tunExitFailed
 				break
 			}
+			if guid == "" && luid != 0 {
+				guid, _ = findTunAdapterExactGUID(tunSessionIdentity{adapter: adapter, luid: luid})
+			}
 			ready = true
 		} else if ready && (!installed || err != nil) {
 			code = tunExitCore
@@ -208,14 +212,35 @@ func runTunOwnedCoreResources(i *tunInstall, pipe, parent windows.Handle, adapte
 	if luid == 0 {
 		luid, _, _, _ = readTunInterfaces(adapter, false)
 	}
+	if luid == 0 {
+		if match, err := findTunAdapter(tunSessionIdentity{adapter: adapter}, false); err == nil && match.luid != 0 {
+			luid = match.luid
+		}
+	}
+	if guid == "" && luid != 0 {
+		guid, _ = findTunAdapterExactGUID(tunSessionIdentity{adapter: adapter, luid: luid})
+	}
+	if ready {
+		_ = gateway.closeConnections(context.Background())
+		_ = gateway.disableTun(context.Background())
+	}
 	_ = gateway.Close()
 	exited, forced := stopTunJob(job, process.Process, process.ProcessId)
 	forceAttempted = forced
 	if !exited {
 		return tunCleanupCore.exitCode()
 	}
-	identity := tunSessionIdentity{adapter: adapter, luid: luid}
-	status := waitTunNetworkCleanup(func() tunCleanupStatus { return probeTunSessionNetwork(identity).status }, time.Now, time.Sleep)
+	identity := tunSessionIdentity{adapter: adapter, luid: luid, guid: guid}
+	var removeAdapter func()
+	if identity.valid() {
+		removeAdapter = func() { _, _ = removeOwnedTunAdapter(identity) }
+	}
+	status := waitTunNetworkCleanupWithFallback(
+		func() tunCleanupStatus { return probeTunSessionNetwork(identity).status },
+		removeAdapter,
+		time.Now,
+		time.Sleep,
+	)
 	if status != 0 {
 		return status.exitCode()
 	}

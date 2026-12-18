@@ -72,9 +72,83 @@ func TestTunCleanupWait(t *testing.T) {
 			}
 		})
 	}
-	if tunHelperCleanupWait <= time.Duration(tunGracefulStopMillis+tunForcedStopMillis)*time.Millisecond+tunNetworkCleanupWait {
+	if tunHelperCleanupWait <= tunCloseConnectionsTimeout+tunDisableTimeout+time.Duration(tunGracefulStopMillis+tunForcedStopMillis)*time.Millisecond+tunNetworkCleanupWait {
 		t.Fatal("launcher timeout must leave margin beyond the helper's cleanup waits")
 	}
+}
+
+func TestTunCleanupFallbackRemovalPacingAndVerification(t *testing.T) {
+	t.Run("fast natural cleanup never invokes fallback removal", func(t *testing.T) {
+		var elapsed time.Duration
+		removals := 0
+		got := waitTunNetworkCleanupWithFallback(
+			func() tunCleanupStatus {
+				if elapsed < 700*time.Millisecond {
+					return tunCleanupAdapterPresent
+				}
+				return 0
+			},
+			func() { removals++ },
+			func() time.Time { return time.Unix(0, int64(elapsed)) },
+			func(d time.Duration) { elapsed += d },
+		)
+		if got != 0 || removals != 0 {
+			t.Fatalf("fast cleanup: status=%v removals=%d, want 0 and 0", got, removals)
+		}
+	})
+
+	t.Run("lingering adapter triggers fallback at first threshold and clears after probe confirms", func(t *testing.T) {
+		var elapsed time.Duration
+		var removalTimes []time.Duration
+		removed := false
+		got := waitTunNetworkCleanupWithFallback(
+			func() tunCleanupStatus {
+				if removed {
+					return 0
+				}
+				return tunCleanupAdapterPresent
+			},
+			func() {
+				removalTimes = append(removalTimes, elapsed)
+				removed = true
+			},
+			func() time.Time { return time.Unix(0, int64(elapsed)) },
+			func(d time.Duration) { elapsed += d },
+		)
+		if got != 0 || len(removalTimes) != 1 || removalTimes[0] != tunAdapterFallbackFirst {
+			t.Fatalf("fallback clear: status=%v times=%v", got, removalTimes)
+		}
+	})
+
+	t.Run("persistent adapter triggers at most two fallback attempts and stays locked when probe fails to clear", func(t *testing.T) {
+		var elapsed time.Duration
+		var removalTimes []time.Duration
+		got := waitTunNetworkCleanupWithFallback(
+			func() tunCleanupStatus { return tunCleanupAdapterPresent },
+			func() { removalTimes = append(removalTimes, elapsed) },
+			func() time.Time { return time.Unix(0, int64(elapsed)) },
+			func(d time.Duration) { elapsed += d },
+		)
+		if got != tunCleanupAdapterPresent || len(removalTimes) != 2 || removalTimes[0] != tunAdapterFallbackFirst || removalTimes[1] != tunAdapterFallbackRetry {
+			t.Fatalf("persistent fallback: status=%v times=%v", got, removalTimes)
+		}
+	})
+
+	t.Run("route-only or query-error never invokes adapter removal", func(t *testing.T) {
+		for _, status := range []tunCleanupStatus{tunCleanupRoutesPresent, tunCleanupAdapterQuery, tunCleanupRoutesQuery} {
+			var elapsed time.Duration
+			removals := 0
+			got := waitTunNetworkCleanupWithFallback(
+				func() tunCleanupStatus { return status },
+				func() { removals++ },
+				func() time.Time { return time.Unix(0, int64(elapsed)) },
+				func(d time.Duration) { elapsed += d },
+			)
+			if got != status || removals != 0 {
+				t.Fatalf("status=%v got=%v removals=%d", status, got, removals)
+			}
+		}
+	})
 }
 
 func TestTunCleanupExitDetails(t *testing.T) {

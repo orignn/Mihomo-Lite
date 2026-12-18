@@ -449,6 +449,11 @@ select:focus, textarea:focus { border-color: var(--accent); }
 }
 .connection-mode .mode-label { font-size: 13px; color: var(--muted); }
 .connection-mode .hint { margin: 0; font-size: 12px; }
+.tun-setup-inline { margin-left: auto; display: inline-flex; align-items: center; }
+.tun-setup-inline[hidden] { display: none; }
+.tun-setup-btn { padding: 6px 12px; font-size: 12.5px; }
+.tun-setup-status { flex-basis: 100%; color: var(--brand); }
+.tun-setup-status[hidden] { display: none; }
 
 .connection-details { position: relative; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .connection-details > summary { width: fit-content; font-size: 13px; color: var(--muted); }
@@ -1024,6 +1029,20 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
 .conn-badge.rule { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 38%, var(--line)); background: color-mix(in srgb, var(--brand) 9%, transparent); }
 .conn-badge.chain { color: var(--text); font-weight: 500; }
 .conn-badge.proc { color: var(--text); }
+.nodes-log-viewport { min-height: 280px; max-height: 540px; }
+.nodes-rules-list { display: flex; flex-direction: column; gap: 6px; }
+.nodes-rule-row { border: 1px solid var(--line); border-radius: 11px; padding: 8px 12px; background: var(--surface); display: grid; grid-template-columns: 54px minmax(110px, auto) minmax(0, 1fr) auto; align-items: center; gap: 8px 10px; font-size: 12.5px; }
+.nodes-rule-index { color: var(--muted); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; }
+.nodes-rule-type { display: inline-flex; align-items: center; justify-content: center; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--text); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+.nodes-rule-payload { font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; word-break: break-word; }
+.nodes-rule-size { color: var(--muted); font-size: 11.5px; margin-left: 6px; font-family: var(--sans); }
+.nodes-rule-proxy { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--brand) 38%, var(--line)); background: color-mix(in srgb, var(--brand) 10%, transparent); color: var(--brand); }
+.nodes-rule-proxy.direct { color: #16a34a; border-color: color-mix(in srgb, #16a34a 38%, var(--line)); background: color-mix(in srgb, #16a34a 10%, transparent); }
+.nodes-rule-proxy.reject { color: #dc2626; border-color: color-mix(in srgb, #dc2626 38%, var(--line)); background: color-mix(in srgb, #dc2626 10%, transparent); }
+@media (max-width: 720px) {
+  .nodes-rule-row { grid-template-columns: auto 1fr auto; }
+  .nodes-rule-payload { grid-column: 1 / -1; }
+}
 </style></head><body><main>
 <header class="topbar"><div class="brand"><svg class="mark" viewBox="0 0 64 64" width="36" height="36" role="img" aria-label="Mihomo Lite">
   <defs>
@@ -1041,8 +1060,7 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
 
 <div class="panel-layout"><div class="panel-content"><div class="page-heading"><div class="page-heading-copy"><h2 id="pageTitle">连接与配置</h2><p id="pageSubtitle">查看代理状态，管理连接使用的配置。</p><p class="draft-status" id="serviceStatus" role="status" hidden></p></div></div>
 <div class="view active" id="connectionView"><section class="card connection-card"><div class="connection" id="connection"><div class="connection-copy"><div class="status" id="status"><span class="dot"></span><span id="connectionStateLabel">正在读取</span></div><h2 class="connection-title" id="statusText">正在读取状态…</h2><p class="description" id="description">正在确认连接与配置。</p><dl class="connection-facts" id="connectionFacts" aria-live="polite"><div><dt id="connectionProfileLabel">已选配置</dt><dd id="connectionProfileName">正在读取…</dd></div><div id="nextProfileFact" hidden><dt id="nextProfileLabel">重连后使用</dt><dd id="selectedProfileName"></dd></div></dl></div><div class="row connection-controls"><button class="primary" id="diagnosePrimary" hidden>查看诊断</button><button class="secondary" id="restart" style="display:none">重新连接</button><a class="button secondary accent" id="panel" href="#" target="_blank" rel="noreferrer" hidden>打开节点面板 ↗</a><button class="primary" id="toggle" disabled>准备中</button><div class="empty-start" id="emptyStart" hidden><div class="row"><button class="primary" id="quickAddSubscription">添加订阅</button><button class="secondary accent" id="quickImport">导入文件</button></div><p class="hint">支持订阅地址和本地 YAML，也可将 .yaml / .yml 文件拖到这里。</p></div></div></div>
-<div class="connection-mode"><span class="mode-label" id="connectionModeLabel">连接模式</span><div class="segmented" id="connectionMode" role="radiogroup" aria-labelledby="connectionModeLabel" aria-describedby="connectionModeHint" aria-disabled="true"><label class="seg"><input type="radio" name="connectionMode" value="system" checked disabled autocomplete="off"><span>系统代理</span></label><label class="seg"><input type="radio" name="connectionMode" value="tun" disabled autocomplete="off"><span>TUN 模式</span></label></div><p class="hint" id="connectionModeHint" role="status">仅在断开后可切换；下次启动默认使用系统代理模式。</p></div>
-<div class="row" id="tunSetupControls" hidden><button type="button" class="secondary accent" id="tunSetup" disabled>安装／修复 TUN 组件</button><p class="hint" id="tunSetupStatus" role="status"></p></div>
+<div class="connection-mode"><span class="mode-label" id="connectionModeLabel">连接模式</span><div class="segmented" id="connectionMode" role="radiogroup" aria-labelledby="connectionModeLabel" aria-describedby="connectionModeHint" aria-disabled="true"><label class="seg"><input type="radio" name="connectionMode" value="system" checked disabled autocomplete="off"><span>系统代理</span></label><label class="seg"><input type="radio" name="connectionMode" value="tun" disabled autocomplete="off"><span>TUN 模式</span></label></div><div class="tun-setup-inline" id="tunSetupControls" hidden><button type="button" class="secondary tun-setup-btn" id="tunSetup" disabled title="首次使用、升级版本或组件丢失时，在断开状态下使用。不会连接 TUN。">安装／修复 TUN 组件</button></div><p class="hint" id="connectionModeHint" role="status">仅在断开后可切换；下次启动默认使用系统代理模式。</p><p class="hint tun-setup-status" id="tunSetupStatus" role="status" hidden></p></div>
 <div class="error" id="error" role="status"></div>
 <details class="connection-details" id="connectionDetails" hidden><summary>连接详情与诊断</summary><p class="hint" id="connectionDetailText"></p><div class="actions"><button class="secondary warning" id="reconnectDetail" hidden>重新连接</button><button class="secondary accent" id="diagnose" aria-controls="diagnostics" aria-expanded="false">连接诊断</button></div>
 <div class="diagnostics" id="diagnostics" hidden>
@@ -1128,13 +1146,15 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
   <div class="segmented" id="nodesSubToggle" role="radiogroup" aria-label="节点与连接视图">
    <label class="seg"><input id="nodesTabProxies" type="radio" name="nodesSubTab" value="proxies" checked autocomplete="off"><span>节点切换</span></label>
    <label class="seg"><input id="nodesTabConnections" type="radio" name="nodesSubTab" value="connections" autocomplete="off"><span>连接排查</span></label>
+   <label class="seg"><input id="nodesTabLogs" type="radio" name="nodesSubTab" value="logs" autocomplete="off"><span>实时日志</span></label>
+   <label class="seg"><input id="nodesTabRules" type="radio" name="nodesSubTab" value="rules" autocomplete="off"><span>规则列表</span></label>
   </div>
   <div class="row">
    <button type="button" class="secondary accent" id="nodesRefreshBtn">刷新</button>
    <a class="button secondary" id="nodesExternalPanel" href="#" target="_blank" rel="noreferrer" hidden>完整面板 ↗</a>
   </div>
  </div>
- <div class="nodes-empty" id="nodesDisconnected"><p id="nodesDisconnectedText">当前未连接内核。连接后即可在此切换节点、整组测速并查看连接命中的规则组。</p><button type="button" class="primary" id="nodesGoConnect">前往连接与配置</button></div>
+ <div class="nodes-empty" id="nodesDisconnected"><p id="nodesDisconnectedText">当前未连接内核。连接后即可在此切换节点、整组测速、查看连接、实时日志与生效规则。</p><button type="button" class="primary" id="nodesGoConnect">前往连接与配置</button></div>
  <div id="nodesProxiesPane" hidden>
   <div class="row search-toolbar" style="margin-bottom:12px"><input id="nodeSearch" type="search" aria-label="筛选策略组或节点" placeholder="筛选策略组或节点名称" autocomplete="off"><span class="rule-count" id="nodesSummary" role="status"></span></div>
   <p class="rule-error" id="nodesError" role="alert"></p>
@@ -1149,6 +1169,33 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
   <p class="conn-summary" id="connSummary" role="status"></p>
   <p class="rule-error" id="connError" role="alert"></p>
   <div class="conn-list" id="connList"></div>
+ </div>
+ <div id="nodesLogsPane" hidden>
+  <div class="conn-toolbar">
+   <div class="log-levels" id="nodesLogLevelFilter" role="group" aria-label="实时日志级别筛选">
+    <button type="button" class="log-level-btn" data-level="all" aria-pressed="true">全部</button>
+    <button type="button" class="log-level-btn" data-level="error" aria-pressed="false">Error</button>
+    <button type="button" class="log-level-btn" data-level="warn" aria-pressed="false">Warn</button>
+    <button type="button" class="log-level-btn" data-level="info" aria-pressed="false">Info</button>
+    <button type="button" class="log-level-btn" data-level="debug" aria-pressed="false">Debug</button>
+   </div>
+   <input id="nodesLogSearch" type="search" aria-label="筛选实时日志" placeholder="筛选域名 / IP / 规则 / 关键词" autocomplete="off">
+   <button type="button" class="secondary" id="nodesLogPauseBtn" aria-pressed="false">暂停刷新</button>
+   <button type="button" class="secondary" id="nodesLogClearBtn">清空视图</button>
+  </div>
+  <p class="conn-summary" id="nodesLogSummary" role="status"></p>
+  <p class="rule-error" id="nodesLogError" role="alert"></p>
+  <div class="log-viewport nodes-log-viewport" id="nodesLogViewport" tabindex="0" role="region" aria-label="内核实时日志"></div>
+ </div>
+ <div id="nodesRulesPane" hidden>
+  <div class="conn-toolbar">
+   <input id="nodesRuleSearch" type="search" aria-label="筛选生效规则" placeholder="筛选规则类型 / 域名 / IP / 目标策略" autocomplete="off">
+   <select id="nodesRuleTypeFilter" aria-label="按规则类型筛选" autocomplete="off"><option value="">全部类型</option></select>
+   <select id="nodesRuleProxyFilter" aria-label="按目标策略筛选" autocomplete="off"><option value="">全部目标</option></select>
+  </div>
+  <p class="conn-summary" id="nodesRulesSummary" role="status"></p>
+  <p class="rule-error" id="nodesRulesError" role="alert"></p>
+  <div class="nodes-rules-list" id="nodesRulesList"></div>
  </div>
 </section></div>
 <footer><span id="footerSummary">仅监听本机 · 系统代理模式 · 无需管理员权限</span><br>关闭管理页不会断开连接；从系统托盘选择“退出”可停止内核并清理代理会话。若异常断电，请检查 Windows 代理设置。</footer>
@@ -1286,9 +1333,12 @@ function canSelectConnectionMode(s){return typeof s.running==='boolean'&&!s.runn
 function canRepairTun(s=state){return isTun(s)&&s.canRepairTun===true&&!s.busy&&!s.running&&!serviceUnavailable&&!connectionActionBusy&&!connectionModeBusy&&!tunStartupCancelBusy&&!tunCleanupRecheckBusy&&!tunSetupBusy}
 function renderTunSetup(s){
  const busy=tunSetupBusy||s.tunSetupRunning;
- $('tunSetupControls').hidden=!isTun(s);
+ const tun=isTun(s);
+ $('tunSetupControls').hidden=!tun;
  $('tunSetup').disabled=!canRepairTun(s);
- $('tunSetupStatus').textContent=busy?'正在安装／修复；请处理 Windows 权限提示。':tunSetupResult||'首次使用或组件丢失时，在断开状态下使用。不会连接 TUN。';
+ const statusText=busy?'正在安装／修复；请处理 Windows 权限提示。':tunSetupResult;
+ $('tunSetupStatus').textContent=tun?statusText:'';
+ $('tunSetupStatus').hidden=!tun||!statusText;
 }
 function renderConnectionControls(s){
  const tun=isTun(s),retry=connectionRetry(s),cancelTunStartup=tunCanCancelStartup(s),disabled=serviceUnavailable||connectionActionBusy||connectionModeBusy||tunStartupCancelBusy||tunSetupBusy;
@@ -1306,17 +1356,17 @@ function renderConnectionControls(s){
 }
 function render(s){
  state=s;applySettings(s,true);renderConnectionControls(s);
- const tun=isTun(s),ready=connectionReady(s),attention=connectionNeedsAttention(s);
- $('version').textContent='v'+s.version;$('connection').className='connection '+(ready?'running ':'')+(s.busy?'busy':attention?'attention':'');
+ const tun=isTun(s),ready=connectionReady(s),tunPending=tun&&s.tunCleanupPending===true,tunBlocked=tun&&s.tunCleanupBlocked===true,attention=connectionNeedsAttention(s)&&!tunPending;
+ $('version').textContent='v'+s.version;$('connection').className='connection '+(ready?'running ':'')+(s.busy||tunPending?'busy':attention?'attention':'');
  if(tun){
-  $('statusText').textContent=s.tunSetupRunning?'正在准备 TUN 组件…':s.busy?'正在处理连接…':s.connectionError?'TUN 连接未成功':ready?'TUN 已连接':s.running?'TUN 未就绪':s.hasConfig?'准备连接 TUN':'添加第一份配置';
-  $('description').textContent=s.tunSetupRunning?'安装／修复完成后仍保持断开。':s.busy?'请稍候，正在准备或结束 TUN 连接。':s.connectionError?'未能建立 TUN 连接，请查看下方错误或运行连接诊断。':s.running?(ready?'TUN 已就绪。':'内核已运行，但 TUN 未就绪，请查看连接诊断。'):(s.hasConfig?'点击「连接 TUN」后，按 Windows UAC 提示确认。':'从订阅地址开始，也可以导入本地配置文件。');
+  $('statusText').textContent=s.tunSetupRunning?'正在准备 TUN 组件…':s.busy?'正在处理连接…':tunPending?'正在回收 TUN 虚拟网卡…':tunBlocked?'TUN 清理未确认':s.connectionError?'TUN 连接未成功':ready?'TUN 已连接':s.running?'TUN 未就绪':s.hasConfig?'准备连接 TUN':'添加第一份配置';
+  $('description').textContent=s.tunSetupRunning?'安装／修复完成后仍保持断开。':s.busy?'请稍候，正在准备或结束 TUN 连接。':tunPending?'TUN 内核已退出，正在后台自动确认本次虚拟网卡与路由回收；确认后自动解除锁止，不会自动重连。':tunBlocked?'本次 TUN 虚拟网卡或路由清理尚未确认，暂时禁止重新连接；请查看下方错误或运行连接诊断。':s.connectionError?'未能建立 TUN 连接，请查看下方错误或运行连接诊断。':s.running?(ready?'TUN 已就绪。':'内核已运行，但 TUN 未就绪，请查看连接诊断。'):(s.hasConfig?'点击「连接 TUN」后，按 Windows UAC 提示确认。':'从订阅地址开始，也可以导入本地配置文件。');
  }else{
   $('statusText').textContent=s.busy?'正在处理连接…':s.proxyError?'系统代理待检查':s.running&&s.proxyEnabled?'系统代理已开启':s.connectionError?'连接未成功':s.running?'系统代理未开启':s.hasConfig?'准备连接':'添加第一份配置';
   $('description').textContent=s.busy?'请稍候，正在准备或结束当前连接。':s.proxyError?'系统代理状态异常，请查看连接诊断并确认恢复结果。':s.connectionError?'未能建立连接，请查看下方错误或运行连接诊断。':s.running?(s.proxyEnabled?'支持系统代理的应用将使用当前连接。':'内核已运行，但系统代理未成功开启，请查看连接诊断。'):(s.hasConfig?'配置已就绪，点击连接即可开启系统代理。':'从订阅地址开始，也可以导入本地配置文件。');
  }
  const panelAvailable=s.hasPanelURL&&(!tun||s.tunEnabled);$('panel').hidden=!panelAvailable;$('footerSummary').textContent=tun?'仅监听本机 · TUN 模式（需 Windows UAC 确认）':'仅监听本机 · 系统代理模式 · 无需管理员权限';$('panel').href=panelAvailable?s.panelURL:'#';
- const error=s.lastError||s.connectionError||(!tun&&s.proxyError)||'';$('error').textContent=error;$('error').className='error '+(error?'visible':'');
+ const error=tunPending?'':(s.lastError||s.connectionError||(!tun&&s.proxyError)||'');$('error').textContent=error;$('error').className='error '+(error?'visible':'');
  $('connectionInfo').style.display=!tun&&s.running?'block':'none';$('ports').textContent=tun?'':'Mixed HTTP + SOCKS5：127.0.0.1:'+s.mixedPort+'　·　面板 API 转发：127.0.0.1:'+s.apiPort;
  $('diagnosticProxyRow').hidden=tun;
  $('connectionPolicyModeHint').hidden=!tun;
@@ -1729,7 +1779,7 @@ const viewHeadings={
  overridesView:['配置设置','DNS、日志与高级覆写。'],
  settingsView:['运行设置','按你的习惯，让它安静地工作。'],
  maintenanceView:['备份与日志','备份、还原与排查运行问题。'],
- nodesView:['节点与连接','切换节点、测速并排查连接命中的规则组。']
+ nodesView:['节点与连接','切换节点、测速、排查连接、实时日志与生效规则。']
 };
 function showView(view){
  if(!Object.hasOwn(viewHeadings,view))return;
@@ -2430,7 +2480,7 @@ async function profileAction(action,id,name='',mode='',extra={}){for(let attempt
 function applyState(s){
  initializeTrayAppearance(s);
  const profilesChanged=state.profileCount!==s.profileCount||!!state.profilePending!==!!s.profilePending||state.profileRevision!==s.profileRevision||state.running!==s.running||state.runningProfileId!==s.runningProfileId;
- const diagnosisChanged=isTun(state)!==isTun(s)||['busy','pid','running','proxyEnabled','proxyError','connectionError','hasConfig','coreReady','panelReady','tunEnabled'].some(key=>state[key]!==s[key]);
+ const diagnosisChanged=isTun(state)!==isTun(s)||['busy','pid','running','proxyEnabled','proxyError','connectionError','hasConfig','coreReady','panelReady','tunEnabled','tunCleanupPending','tunCleanupBlocked'].some(key=>state[key]!==s[key]);
  render(s);
  syncProfileControls();
  if(profilesChanged){clearConfigPreview();loadProfiles();if(activeView==='overridesView'&&!overrideDirty())openOverrides()}
@@ -2850,8 +2900,10 @@ function markConnectionPolicyDirty(){if(settingsBusy)return;connectionPolicyDirt
 $('saveConnectionPolicy').onclick=async()=>{if(settingsBusy)return;try{await saveRuntimeSettings({connectionPolicy:readConnectionPolicy()},'连接策略已保存；启动自动连接下次启动生效')}catch(e){$('connectionPolicyError').textContent=e.message}};
 function runtimeSettingsDirty(){if(settingsBusy)return true;if(portDraftBaseline!==null){try{if(JSON.stringify(readPortSettings())!==portDraftBaseline)return true}catch{return true}}if(policyDraftBaseline!==null){try{if(JSON.stringify(readConnectionPolicy())!==policyDraftBaseline)return true}catch{return true}}return false}
 const $opt=id=>{try{return $(id)}catch{return null}};
-let nodesSubTab='proxies',nodesGroups=[],nodesLoaded=false,nodesOpenGroups=new Set(),nodesLoading=false,nodesDelayBusy=new Set();
+let nodesSubTab='proxies',nodesGroups=[],nodesLoaded=false,nodesOpenGroups=new Set(),nodesOpenInitialized=false,nodesLoading=false,nodesDelayBusy=new Set();
 let connSnapshot=null,connPaused=false,connLoading=false,connRequestSeq=0,nodesRequestSeq=0;
+let nodesLogEntries=[],nodesLogLatestSeq=0,nodesLogClearedSeq=0,nodesLogLevel='all',nodesLogPaused=false,nodesLogLoading=false,nodesLogRequestSeq=0,nodesLogMode='';
+let nodesRulesData=null,nodesRulesLoading=false,nodesRulesRequestSeq=0,nodesRulesSearchTimer=null;
 function isNodesReady(s=state){return !!s?.running&&!s.busy&&(!isTun(s)||!!s.tunEnabled)&&!serviceUnavailable}
 function formatBytesCompact(n){
  const v=Number(n)||0;
@@ -2874,12 +2926,15 @@ function renderNodesVisibility(){
   ext.href=panelAvailable&&state.panelURL?state.panelURL:'#';
  }
  const ready=isNodesReady();
- const disc=$opt('nodesDisconnected'),pPane=$opt('nodesProxiesPane'),cPane=$opt('nodesConnectionsPane'),refBtn=$opt('nodesRefreshBtn'),discText=$opt('nodesDisconnectedText');
+ const disc=$opt('nodesDisconnected'),pPane=$opt('nodesProxiesPane'),cPane=$opt('nodesConnectionsPane'),lPane=$opt('nodesLogsPane'),rPane=$opt('nodesRulesPane'),refBtn=$opt('nodesRefreshBtn'),discText=$opt('nodesDisconnectedText');
  if(disc)disc.hidden=ready;
  if(pPane)pPane.hidden=!ready||nodesSubTab!=='proxies';
  if(cPane)cPane.hidden=!ready||nodesSubTab!=='connections';
- if(refBtn)refBtn.disabled=!ready||(nodesSubTab==='proxies'?nodesLoading:connLoading);
- if(!ready&&discText)discText.textContent=serviceUnavailable?'管理服务暂时不可达，无法读取节点与连接。':state?.busy?'正在处理连接，请稍候…':'当前未连接内核。连接后即可在此切换节点、整组测速并查看连接命中的规则组。';
+ if(lPane)lPane.hidden=!ready||nodesSubTab!=='logs';
+ if(rPane)rPane.hidden=!ready||nodesSubTab!=='rules';
+ const tabBusy=nodesSubTab==='proxies'?nodesLoading:nodesSubTab==='connections'?connLoading:nodesSubTab==='logs'?nodesLogLoading:nodesRulesLoading;
+ if(refBtn)refBtn.disabled=!ready||tabBusy;
+ if(!ready&&discText)discText.textContent=serviceUnavailable?'管理服务暂时不可达，无法读取节点与连接。':state?.busy?'正在处理连接，请稍候…':'当前未连接内核。连接后即可在此切换节点、整组测速、查看连接、实时日志与生效规则。';
 }
 function renderNodesGroups(){
  const container=$opt('nodesGroupList'),summary=$opt('nodesSummary');
@@ -2890,6 +2945,13 @@ function renderNodesGroups(){
   if(summary)summary.textContent=nodesLoaded?'当前配置没有可展示的策略组':'正在读取节点…';
   return;
  }
+ if(!nodesOpenInitialized){
+  nodesOpenGroups.clear();
+  for(let gi=0;gi<nodesGroups.length;gi++){
+   if(gi<2||nodesGroups[gi].name==='统一代理')nodesOpenGroups.add(nodesGroups[gi].name);
+  }
+  nodesOpenInitialized=true;
+ }
  let visibleGroups=0,visibleNodes=0;
  for(let gi=0;gi<nodesGroups.length;gi++){
   const group=nodesGroups[gi];
@@ -2899,14 +2961,13 @@ function renderNodesGroups(){
   visibleGroups++;visibleNodes+=items.length;
   const details=document.createElement('details');
   details.className='nodes-group';
-  const defaultOpen=gi<2||group.name==='统一代理'||!!q;
-  details.open=nodesOpenGroups.has(group.name)||(!nodesOpenGroups.size&&defaultOpen)||!!q;
-  details.ontoggle=()=>{if(details.open)nodesOpenGroups.add(group.name);else nodesOpenGroups.delete(group.name)};
+  details.open=!!q||nodesOpenGroups.has(group.name);
+  details.ontoggle=()=>{if(q)return;if(details.open)nodesOpenGroups.add(group.name);else nodesOpenGroups.delete(group.name)};
   const head=document.createElement('summary');
   const title=document.createElement('div');title.className='nodes-group-title';
   const nameSpan=document.createElement('span');nameSpan.textContent=group.name;title.appendChild(nameSpan);
   if(group.now){const nowPill=document.createElement('span');nowPill.className='nodes-pill active';nowPill.textContent=group.now;title.appendChild(nowPill)}
-  const typePill=document.createElement('span');typePill.className='nodes-pill';typePill.textContent=group.canSelect?'手动选择':(group.type||'策略组');title.appendChild(typePill);
+  if(!group.canSelect&&group.type){const typePill=document.createElement('span');typePill.className='nodes-pill';typePill.textContent=group.type;title.appendChild(typePill)}
   head.appendChild(title);
   const actions=document.createElement('div');actions.className='row';
   const testBtn=document.createElement('button');testBtn.type='button';testBtn.className='secondary accent';testBtn.style.padding='5px 10px';testBtn.style.fontSize='12px';
@@ -3065,30 +3126,178 @@ function pollVisibleConnections(){
  if(document.hidden||activeView!=='nodesView'||nodesSubTab!=='connections'||connPaused||!isNodesReady())return;
  loadNodesConnections();
 }
+function renderNodesLogs(){
+ const vp=$opt('nodesLogViewport'),summary=$opt('nodesLogSummary');
+ if(!vp)return;
+ const wasAtBottom=vp.scrollHeight-vp.scrollTop-vp.clientHeight<=24;
+ const q=($opt('nodesLogSearch')?.value||'').trim().toLowerCase();
+ const visible=nodesLogEntries.filter(e=>e.seq>nodesLogClearedSeq);
+ const filtered=visible.filter(e=>{
+  const group=logLevelGroup(e.level||'INFO');
+  if(nodesLogLevel!=='all'&&group!==nodesLogLevel)return false;
+  if(!q)return true;
+  return (e.payload||'').toLowerCase().includes(q)||(e.level||'').toLowerCase().includes(q)||(e.time||'').toLowerCase().includes(q);
+ });
+ if(summary){
+  const modeLabel=nodesLogMode==='tun'?'TUN 模式':nodesLogMode==='system'?'系统代理模式':'当前会话';
+  const countText=filtered.length===visible.length?`共 ${visible.length} 条内核日志`:`匹配 ${filtered.length} / ${visible.length} 条`;
+  summary.textContent=`${modeLabel} · ${countText}（最多保留最近 1000 条）${nodesLogPaused?' · 已暂停':''}`;
+ }
+ const frag=document.createDocumentFragment();
+ if(!filtered.length){
+  frag.appendChild(logPart('div','log-empty',visible.length?'没有匹配当前筛选条件的日志':'暂无内核实时日志，产生网络请求后会在此显示'));
+ }else{
+  const activeRules=Array.isArray(coreLogRules)?coreLogRules.filter(r=>r&&r.enabled!==false&&r.value):[];
+  for(const e of filtered){
+   const label=(e.level||'INFO').toUpperCase();
+   const entry={
+    raw:e.payload||'',
+    message:e.payload||'',
+    time:(e.time||'').slice(0,8),
+    fullTime:e.time||'',
+    label,
+    inferred:false,
+    group:logLevelGroup(label),
+    route:(e.payload||'').match(logRoute)
+   };
+   const hit=activeRules.length?activeRules.find(r=>entry.message.includes(r.value)):null;
+   frag.appendChild(buildLogRow(entry,hit));
+  }
+ }
+ vp.textContent='';
+ vp.appendChild(frag);
+ if(wasAtBottom)vp.scrollTop=vp.scrollHeight;
+}
+async function loadNodesLogs(full=false){
+ if(!isNodesReady()||nodesLogLoading)return;
+ const seq=++nodesLogRequestSeq;nodesLogLoading=true;renderNodesVisibility();
+ if(coreLogRules===null){api('/api/rules').then(d=>{if(Array.isArray(d?.rules)){coreLogRules=d.rules;if(activeView==='nodesView'&&nodesSubTab==='logs')renderNodesLogs()}}).catch(()=>{})}
+ try{
+  const since=full?0:nodesLogLatestSeq;
+  const data=await api(`/api/nodes/logs?since=${since}&limit=500`);
+  if(seq!==nodesLogRequestSeq)return;
+  nodesLogMode=data?.mode||'';
+  const incoming=Array.isArray(data?.entries)?data.entries:[];
+  if(full||data?.reset){
+   nodesLogEntries=incoming;
+   if(data?.reset)nodesLogClearedSeq=0;
+  }else if(incoming.length){
+   nodesLogEntries=nodesLogEntries.concat(incoming);
+   if(nodesLogEntries.length>1000)nodesLogEntries=nodesLogEntries.slice(nodesLogEntries.length-1000);
+  }
+  if(typeof data?.latestSeq==='number')nodesLogLatestSeq=data.latestSeq;
+  const errEl=$opt('nodesLogError');if(errEl)errEl.textContent='';
+  renderNodesLogs();
+ }catch(e){
+  const errEl=$opt('nodesLogError');if(seq===nodesLogRequestSeq&&errEl)errEl.textContent=e.message;
+ }finally{
+  if(seq===nodesLogRequestSeq){nodesLogLoading=false;renderNodesVisibility()}
+ }
+}
+function pollVisibleNodesLogs(){
+ if(document.hidden||activeView!=='nodesView'||nodesSubTab!=='logs'||nodesLogPaused||!isNodesReady())return;
+ loadNodesLogs(false);
+}
+function syncSelectOptions(select,values,allLabel){
+ if(!select)return;
+ const prev=select.value;
+ const currentOpts=Array.from(select.options||[]).slice(1).map(o=>o.value);
+ if(JSON.stringify(currentOpts)!==JSON.stringify(values)){
+  select.textContent='';
+  const allOpt=document.createElement('option');allOpt.value='';allOpt.textContent=allLabel;select.appendChild(allOpt);
+  for(const v of values){const opt=document.createElement('option');opt.value=v;opt.textContent=v;select.appendChild(opt)}
+  select.value=values.includes(prev)?prev:'';
+ }
+}
+function renderNodesRules(){
+ const list=$opt('nodesRulesList'),summary=$opt('nodesRulesSummary');
+ if(!list)return;
+ const data=nodesRulesData;
+ if(!data){
+  list.textContent='';
+  if(summary)summary.textContent='正在读取内核生效规则…';
+  return;
+ }
+ syncSelectOptions($opt('nodesRuleTypeFilter'),Array.isArray(data.types)?data.types:[],'全部类型');
+ syncSelectOptions($opt('nodesRuleProxyFilter'),Array.isArray(data.proxies)?data.proxies:[],'全部目标');
+ const rules=Array.isArray(data.rules)?data.rules:[];
+ if(summary){
+  const countText=data.matched===data.total?`共 ${data.total} 条生效规则`:`匹配 ${data.matched} / ${data.total} 条规则`;
+  summary.textContent=`${countText}${data.truncated?`（仅展示前 ${rules.length} 条，可输入关键词精确筛选）`:''} · 按内核实际匹配优先级排序`;
+ }
+ list.textContent='';
+ if(!rules.length){
+  const empty=document.createElement('div');empty.className='nodes-empty';empty.textContent=data.total?'当前筛选条件下无匹配规则':'内核当前无生效规则';list.appendChild(empty);
+  return;
+ }
+ const frag=document.createDocumentFragment();
+ for(const r of rules){
+  const row=document.createElement('div');row.className='nodes-rule-row';
+  const idx=document.createElement('span');idx.className='nodes-rule-index';idx.textContent='#'+r.index;row.appendChild(idx);
+  const typeEl=document.createElement('span');typeEl.className='nodes-rule-type';typeEl.textContent=r.type||'-';row.appendChild(typeEl);
+  const payload=document.createElement('span');payload.className='nodes-rule-payload';payload.textContent=r.payload||'(无载荷)';
+  if(r.size>0){const sz=document.createElement('span');sz.className='nodes-rule-size';sz.textContent=`· ${r.size} 条`;payload.appendChild(sz)}
+  row.appendChild(payload);
+  const proxy=document.createElement('span');
+  const pKind=/^REJECT(?:-DROP)?$/i.test(r.proxy||'')?' reject':/^DIRECT$/i.test(r.proxy||'')?' direct':'';
+  proxy.className='nodes-rule-proxy'+pKind;proxy.textContent=r.proxy||'-';
+  row.appendChild(proxy);
+  frag.appendChild(row);
+ }
+ list.appendChild(frag);
+}
+async function loadNodesRules(){
+ if(!isNodesReady())return;
+ const seq=++nodesRulesRequestSeq;nodesRulesLoading=true;renderNodesVisibility();
+ try{
+  const params=new URLSearchParams();
+  const q=($opt('nodesRuleSearch')?.value||'').trim();
+  const t=$opt('nodesRuleTypeFilter')?.value||'';
+  const p=$opt('nodesRuleProxyFilter')?.value||'';
+  if(q)params.set('q',q);
+  if(t)params.set('type',t);
+  if(p)params.set('proxy',p);
+  const qs=params.toString();
+  const data=await api('/api/nodes/rules'+(qs?'?'+qs:''));
+  if(seq!==nodesRulesRequestSeq)return;
+  nodesRulesData=data;
+  const errEl=$opt('nodesRulesError');if(errEl)errEl.textContent='';
+  renderNodesRules();
+ }catch(e){
+  const errEl=$opt('nodesRulesError');if(seq===nodesRulesRequestSeq&&errEl)errEl.textContent=e.message;
+ }finally{
+  if(seq===nodesRulesRequestSeq){nodesRulesLoading=false;renderNodesVisibility()}
+ }
+}
+function loadActiveNodesTab(fullLogs=false){
+ if(nodesSubTab==='proxies')loadNodesProxies();
+ else if(nodesSubTab==='connections')loadNodesConnections();
+ else if(nodesSubTab==='logs')loadNodesLogs(fullLogs);
+ else if(nodesSubTab==='rules')loadNodesRules();
+}
 function syncNodesViewState(reload=false){
  renderNodesVisibility();
  if(!isNodesReady()){
-  nodesGroups=[];nodesLoaded=false;connSnapshot=null;
-  const gEl=$opt('nodesGroupList'),cEl=$opt('connList');
-  if(gEl)gEl.textContent='';
-  if(cEl)cEl.textContent='';
+  nodesGroups=[];nodesLoaded=false;nodesOpenGroups.clear();nodesOpenInitialized=false;connSnapshot=null;nodesLogEntries=[];nodesLogLatestSeq=0;nodesLogClearedSeq=0;nodesRulesData=null;
+  for(const id of ['nodesGroupList','connList','nodesLogViewport','nodesRulesList']){const el=$opt(id);if(el)el.textContent=''}
   return;
  }
  if(activeView==='nodesView'&&(reload||!nodesLoaded)){
-  if(nodesSubTab==='proxies')loadNodesProxies();
-  else loadNodesConnections();
+  loadActiveNodesTab(reload);
  }
 }
 {
  const sub=$opt('nodesSubToggle'),ref=$opt('nodesRefreshBtn'),go=$opt('nodesGoConnect'),ns=$opt('nodeSearch'),cs=$opt('connSearch'),cg=$opt('connGroupFilter'),cp=$opt('connPauseBtn');
+ const nlf=$opt('nodesLogLevelFilter'),nls=$opt('nodesLogSearch'),nlp=$opt('nodesLogPauseBtn'),nlc=$opt('nodesLogClearBtn');
+ const nrs=$opt('nodesRuleSearch'),nrt=$opt('nodesRuleTypeFilter'),nrp=$opt('nodesRuleProxyFilter');
  if(sub)sub.onchange=()=>{
   const next=getSegmentedValue('nodesSubToggle');
-  if(next==='proxies'||next==='connections'){
+  if(next==='proxies'||next==='connections'||next==='logs'||next==='rules'){
    nodesSubTab=next;renderNodesVisibility();
-   if(isNodesReady()){if(nodesSubTab==='proxies')loadNodesProxies();else loadNodesConnections()}
+   if(isNodesReady())loadActiveNodesTab(next==='logs'&&!nodesLogEntries.length);
   }
  };
- if(ref)ref.onclick=()=>{if(nodesSubTab==='proxies')loadNodesProxies();else loadNodesConnections()};
+ if(ref)ref.onclick=()=>loadActiveNodesTab(nodesSubTab==='logs');
  if(go)go.onclick=()=>showView('connectionView');
  if(ns)ns.oninput=()=>renderNodesGroups();
  if(cs)cs.oninput=()=>renderConnectionsList();
@@ -3100,6 +3309,31 @@ function syncNodesViewState(reload=false){
   renderConnectionsList();
   if(!connPaused)pollVisibleConnections();
  };
+ if(nlf)nlf.onclick=event=>{
+  const btn=event.target.closest?.('button[data-level]');
+  if(!btn)return;
+  nodesLogLevel=btn.dataset.level||'all';
+  for(const b of nlf.querySelectorAll('button[data-level]'))b.setAttribute('aria-pressed',String(b===btn));
+  renderNodesLogs();
+ };
+ if(nls)nls.oninput=()=>renderNodesLogs();
+ if(nlp)nlp.onclick=()=>{
+  nodesLogPaused=!nodesLogPaused;
+  nlp.setAttribute('aria-pressed',String(nodesLogPaused));
+  nlp.textContent=nodesLogPaused?'继续刷新':'暂停刷新';
+  renderNodesLogs();
+  if(!nodesLogPaused)pollVisibleNodesLogs();
+ };
+ if(nlc)nlc.onclick=()=>{
+  nodesLogClearedSeq=nodesLogLatestSeq;
+  renderNodesLogs();
+ };
+ if(nrs)nrs.oninput=()=>{
+  clearTimeout(nodesRulesSearchTimer);
+  nodesRulesSearchTimer=setTimeout(()=>loadNodesRules(),200);
+ };
+ if(nrt)nrt.onchange=()=>loadNodesRules();
+ if(nrp)nrp.onchange=()=>loadNodesRules();
 }
 
 function startManagementPage(){
@@ -3107,7 +3341,7 @@ function startManagementPage(){
  const hash=globalThis.location?.hash.slice(1);
  const view=Object.hasOwn(viewHeadings,hash)?hash:'connectionView';
  showView(view);loadView(view);
- setInterval(refreshVisibleSettings,1500);setInterval(pollVisibleLogs,2000);setInterval(pollVisibleConnections,2000);
+ setInterval(refreshVisibleSettings,1500);setInterval(pollVisibleLogs,2000);setInterval(pollVisibleConnections,2000);setInterval(pollVisibleNodesLogs,2000);
  loadProfiles();refreshState();
 }
 startManagementPage();

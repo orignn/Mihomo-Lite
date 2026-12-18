@@ -753,6 +753,22 @@ test('OPT044 embedded icon and tab title track confirmed, busy, attention, and u
  ui.emit(online); title('● 已连接');
 });
 
+test('TUN cleanup pending shows recycling state instead of connection failure, while blocked escalates clearly', () => {
+ const ui=fixture();
+ render(ui,{...tunCleanupLocked,tunCleanupPending:true,tunCleanupBlocked:false,lastError:tunCleanupLocked.connectionError});
+ assert.equal(ui.get('statusText').textContent,'正在回收 TUN 虚拟网卡…');
+ assert.match(ui.get('description').textContent,/后台自动确认/);
+ assert.equal(ui.get('connection').className,'connection busy');
+ assert.equal(ui.get('error').textContent,'');
+ assert.equal(ui.get('toggle').disabled,true);
+ render(ui,{...tunCleanupLocked,tunCleanupPending:false,tunCleanupBlocked:true,lastError:tunCleanupLocked.connectionError});
+ assert.equal(ui.get('statusText').textContent,'TUN 清理未确认');
+ assert.match(ui.get('description').textContent,/清理尚未确认/);
+ assert.equal(ui.get('connection').className,'connection attention');
+ assert.equal(ui.get('error').textContent,tunCleanupLocked.connectionError);
+ assert.equal(ui.get('toggle').disabled,true);
+});
+
 test('diff view folds exactly ±3 lines even when replacing one line with two, and preserves its bounded fallback',()=>{
  const ui=fixture(),prefix=['far-start','before3','before2','before1'],suffix=['after1','after2','after3','far-end'];
  const model=ui.context.analyzeSubscriptionDiff([...prefix,'old',...suffix].join('\n'),[...prefix,'new','extra',...suffix].join('\n'));

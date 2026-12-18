@@ -330,3 +330,48 @@ func TestTunPanelGatewayConfigResponseFailClosed(t *testing.T) {
 		t.Fatal("credential response did not fail closed")
 	}
 }
+
+func TestTunPanelGatewayDisableTunInternalOnly(t *testing.T) {
+	var seenMethod, seenPath, seenBody, seenAuth string
+	g, base := testTunPanelGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seenMethod, seenPath, seenBody, seenAuth = r.Method, r.URL.Path, string(body), r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	// External callers through the public gateway must still be denied PATCH /configs.
+	status, _ := tunGatewayRequest(t, base, http.MethodPatch, "/configs", `{"tun":{"enable":false}}`, g.secret)
+	if status != http.StatusForbidden {
+		t.Fatalf("external PATCH /configs: got %d, want 403", status)
+	}
+	if seenPath != "" {
+		t.Fatalf("external PATCH reached backend: %s %s", seenMethod, seenPath)
+	}
+	// Internal helper shutdown call reaches the process-owned backend with backendSecret.
+	if !g.disableTun(context.Background()) {
+		t.Fatal("expected disableTun to succeed against backend")
+	}
+	if seenMethod != http.MethodPatch || seenPath != "/configs" || seenBody != `{"tun":{"enable":false}}` || seenAuth != "Bearer "+g.backendSecret {
+		t.Fatalf("unexpected internal disableTun request: %s %s body=%q auth_match=%v", seenMethod, seenPath, seenBody, seenAuth == "Bearer "+g.backendSecret)
+	}
+}
+
+func TestTunPanelGatewayCloseConnectionsInternalOnly(t *testing.T) {
+	var seenMethod, seenPath, seenAuth string
+	g, base := testTunPanelGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod, seenPath, seenAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	status, _ := tunGatewayRequest(t, base, http.MethodDelete, "/connections", "", g.secret)
+	if status != http.StatusForbidden {
+		t.Fatalf("external DELETE /connections: got %d, want 403", status)
+	}
+	if seenPath != "" {
+		t.Fatalf("external DELETE /connections reached backend: %s %s", seenMethod, seenPath)
+	}
+	if !g.closeConnections(context.Background()) {
+		t.Fatal("expected closeConnections to succeed against backend")
+	}
+	if seenMethod != http.MethodDelete || seenPath != "/connections" || seenAuth != "Bearer "+g.backendSecret {
+		t.Fatalf("unexpected internal closeConnections request: %s %s auth_match=%v", seenMethod, seenPath, seenAuth == "Bearer "+g.backendSecret)
+	}
+}

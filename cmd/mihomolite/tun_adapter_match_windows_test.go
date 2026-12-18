@@ -42,3 +42,48 @@ func TestTunAdapterDiagnosticNameBounded(t *testing.T) {
 		t.Fatalf("unexpected sanitized and bounded name: %q", label)
 	}
 }
+
+func TestTunAdapterPresenceAndRecycledLUID(t *testing.T) {
+	for _, tc := range []struct {
+		oper uint32
+		want bool
+	}{
+		{1, true},  // Up
+		{2, true},  // Down (e.g. force-killed residual)
+		{4, true},  // Unknown
+		{5, true},  // Dormant
+		{6, false}, // IfOperStatusNotPresent (already removed tombstone)
+		{7, true},  // LowerLayerDown
+	} {
+		if got := tunAdapterPresenceRelevant(tc.oper); got != tc.want {
+			t.Fatalf("tunAdapterPresenceRelevant(%d) = %v, want %v", tc.oper, got, tc.want)
+		}
+	}
+
+	const ownGUID = "{D22C84D0-5C98-1CF8-FD6A-75849B9B5FE0}"
+	const otherGUID = "{0AFD3ED9-02C8-0811-124D-1682118B6574}"
+	id := tunSessionIdentity{adapter: "MihomoLite-181534b4a1a0", luid: 14918723538255872, guid: ownGUID}
+
+	// Same LUID but a different live Wintun adapter GUID (e.g. Clash Verge "Meta") must not match.
+	if got := matchTunAdapterWithGUID(id, "Meta", id.luid, otherGUID, false); got.kind != 0 {
+		t.Fatalf("recycled LUID from another adapter falsely matched: %+v", got)
+	}
+	if !tunLUIDRecycledByOther(id, otherGUID) {
+		t.Fatal("expected recycled LUID detection for different valid GUID")
+	}
+	if tunLUIDRecycledByOther(id, ownGUID) {
+		t.Fatal("same GUID must not be treated as recycled")
+	}
+	if tunLUIDRecycledByOther(tunSessionIdentity{adapter: id.adapter, luid: id.luid}, otherGUID) {
+		t.Fatal("missing session GUID must stay fail-closed")
+	}
+
+	// Same LUID and same GUID (even if renamed) still matches by LUID.
+	if got := matchTunAdapterWithGUID(id, "Renamed Tunnel", id.luid, ownGUID, false); got.kind != tunByLUID {
+		t.Fatalf("same GUID renamed adapter: got %+v, want tunByLUID", got)
+	}
+	// Exact session name still matches even if GUID differs.
+	if got := matchTunAdapterWithGUID(id, id.adapter, id.luid, otherGUID, false); got.kind != tunByName {
+		t.Fatalf("exact session name: got %+v, want tunByName", got)
+	}
+}

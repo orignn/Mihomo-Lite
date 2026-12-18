@@ -55,6 +55,9 @@ func (a *Application) handleTunCleanupRecheck(w http.ResponseWriter, r *http.Req
 		detail := strings.ReplaceAll(obs.status.detail(), "确认期结束前", "本次复查时")
 		a.connectionError = tunCleanupError(detail).Error()
 		a.lastError = a.connectionError
+		if obs.status&^(tunCleanupAdapterPresent|tunCleanupRoutesPresent) == 0 {
+			a.beginDeferredTunCleanupLocked(id)
+		}
 	}
 	d := a.tunDiagnosticsLocked(nil, a.connectionError)
 	a.broadcastLocked()

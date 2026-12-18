@@ -411,6 +411,21 @@ func TestUntrustedBackupACLRejected(t *testing.T) {
 	if after := backupTestTree(t, stage); !reflect.DeepEqual(before, after) {
 		t.Fatal("untrusted backup changed")
 	}
+	// Even if an extra admin SID were passed, a user-owned directory must still
+	// be rejected because Owner is not a trusted system/admin SID.
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || user == nil {
+		t.Fatalf("read token user: %v", err)
+	}
+	path, _ := windows.UTF16PtrFromString(stage)
+	h, err := windows.CreateFile(path, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if trustedACLWithExtra(h, false, user.User.Sid) {
+		t.Fatal("user-owned directory must never pass trustedBackupACL even with extraAdmin")
+	}
 }
 
 func TestBackupReparsePointsAreNeverFollowed(t *testing.T) {

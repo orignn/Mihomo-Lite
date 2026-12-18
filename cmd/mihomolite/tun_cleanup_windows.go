@@ -8,13 +8,17 @@ import (
 )
 
 const (
-	tunGracefulStopMillis = 3000
-	tunForcedStopMillis   = 1600
-	tunNetworkCleanupWait = 8 * time.Second
-	tunCleanupPoll        = 150 * time.Millisecond
-	// Includes both core stop waits, Windows network confirmation, and margin
-	// for shutdown notification and helper teardown.
-	tunHelperCleanupWait = 16 * time.Second
+	tunCloseConnectionsTimeout = 800 * time.Millisecond
+	tunDisableTimeout          = 4 * time.Second
+	tunGracefulStopMillis      = 3000
+	tunForcedStopMillis        = 1600
+	tunNetworkCleanupWait      = 10 * time.Second
+	tunAdapterFallbackFirst    = 1500 * time.Millisecond
+	tunAdapterFallbackRetry    = 4500 * time.Millisecond
+	tunCleanupPoll             = 150 * time.Millisecond
+	// Includes connection drain, graceful TUN disable, core stop waits,
+	// Windows network confirmation, and margin for helper teardown.
+	tunHelperCleanupWait = 24 * time.Second
 	tunCleanupExitBase   = 0x40
 )
 
@@ -40,6 +44,7 @@ func tunCleanupError(detail string) error {
 type tunSessionIdentity struct {
 	adapter string
 	luid    uint64
+	guid    string
 }
 
 func (id tunSessionIdentity) valid() bool {
@@ -71,7 +76,13 @@ func probeTunSessionNetwork(id tunSessionIdentity) tunNetworkObservation {
 			obs.match = match
 			return match.kind != 0, err
 		},
-		func() (bool, error) { present, _, err := tunRouteState(id.luid); return present, err },
+		func() (bool, error) {
+			if obs.match.kind == 0 && tunLUIDRecycledByOtherAdapter(id) {
+				return false, nil
+			}
+			present, _, err := tunRouteState(id.luid)
+			return present, err
+		},
 	)
 	return obs
 }
@@ -132,14 +143,32 @@ func tunCleanupPollInterval(elapsed time.Duration) time.Duration {
 }
 
 func waitTunNetworkCleanup(probe func() tunCleanupStatus, now func() time.Time, pause func(time.Duration)) tunCleanupStatus {
+	return waitTunNetworkCleanupWithFallback(probe, nil, now, pause)
+}
+
+func waitTunNetworkCleanupWithFallback(probe func() tunCleanupStatus, removeAdapter func(), now func() time.Time, pause func(time.Duration)) tunCleanupStatus {
 	start := now()
 	deadline := start.Add(tunNetworkCleanupWait)
+	fallbackAttempts := 0
 	for {
 		status := probe()
 		current := now()
 		remaining := deadline.Sub(current)
 		if status == 0 || remaining <= 0 {
 			return status
+		}
+		elapsed := current.Sub(start)
+		if removeAdapter != nil && status&tunCleanupAdapterPresent != 0 {
+			if (fallbackAttempts == 0 && elapsed >= tunAdapterFallbackFirst) ||
+				(fallbackAttempts == 1 && elapsed >= tunAdapterFallbackRetry) {
+				fallbackAttempts++
+				removeAdapter()
+				current = now()
+				remaining = deadline.Sub(current)
+				if remaining <= 0 {
+					return probe()
+				}
+			}
 		}
 		pause(min(tunCleanupPollInterval(current.Sub(start)), remaining))
 	}

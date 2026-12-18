@@ -216,18 +216,27 @@ func (a *Application) startTunCore(ctx context.Context) (startErr error) {
 		return errors.Join(panelErr, stopTunCore(session))
 	}
 	session := &coreSession{profile: profile, tun: process, pid: process.pid, done: make(chan struct{}), ready: true}
+	a.liveLogBuffer().Reset()
 	a.mu.Lock()
 	a.runtime, a.panelProxy = runtime, panel
 	a.core, a.corePID = session, process.pid
 	a.clearAppliedProfilePending(profile.ID)
 	a.broadcastLocked()
 	a.mu.Unlock()
+	logPort, logSecret := runtime.APIPort, runtime.Secret
+	if logPort == 0 || logSecret == "" {
+		logPort, logSecret = process.panelPort, process.panelSecret
+	}
+	if logPort != 0 && logSecret != "" {
+		a.startTunLogCollector(session, nodesUpstream{port: logPort, secret: logSecret, mode: connectionModeTun})
+	}
 	go a.watchTunCore(session)
 	return nil
 }
 
 func (a *Application) watchTunCore(session *coreSession) {
 	<-session.tun.done
+	session.stopLogCollector()
 	result := session.tun.result()
 	session.tun.selections.close()
 	a.mu.Lock()
@@ -247,7 +256,7 @@ func (a *Application) watchTunCore(session *coreSession) {
 				a.tunCleanupTarget = session.tun.identity
 				var outcome tunCleanupOutcome
 				a.tunCleanupAttributeStop = errors.As(result, &outcome) && outcome.status&tunCleanupAdapterPresent != 0
-				if session.stopping && outcome.status == tunCleanupAdapterPresent {
+				if session.stopping && outcome.status != 0 && outcome.status&^(tunCleanupAdapterPresent|tunCleanupRoutesPresent) == 0 {
 					a.beginDeferredTunCleanupLocked(session.tun.identity)
 				}
 			}
@@ -270,10 +279,12 @@ func (a *Application) watchTunCore(session *coreSession) {
 	if panel != nil {
 		_ = panel.Close()
 	}
+	session.waitLogCollector(500 * time.Millisecond)
 	close(session.done)
 }
 
 func stopTunCore(session *coreSession) error {
+	session.stopLogCollector()
 	session.tun.stop()
 	select {
 	case <-session.done:
@@ -301,7 +312,7 @@ func (a *Application) tunDiagnosticsLocked(session *coreSession, failure string)
 		}
 		d.Core = diagnosticCheck{"error", "TUN 清理未确认，暂时禁止重新连接"}
 		if a.tunCleanupDeferred.valid() {
-			d.Advice = "断开后最多后台只读观察 30 秒，确认无残留前继续锁止，不会自动重连。"
+			d.Advice = "断开后最多后台只读观察 90 秒，确认无残留前继续锁止，不会自动重连。"
 		}
 		if detail := a.tunCleanupMatch.detail(); detail != "" {
 			d.Reason += "。本次复查 · " + detail

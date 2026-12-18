@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,6 +23,7 @@ const (
 	nodesDelayTimeoutMS   = "5000"
 	nodesMaxBodyBytes     = 8 << 20
 	nodesMaxConnections   = 500
+	nodesMaxRules         = 3000
 	nodesDelayHTTPTimeout = 8 * time.Second
 )
 
@@ -462,5 +464,149 @@ func (a *Application) handleNodesConnections(w http.ResponseWriter, r *http.Requ
 		Truncated:     truncated,
 		Groups:        groups,
 		Connections:   items,
+	})
+}
+
+type nodesLogsResponse struct {
+	Mode      string             `json:"mode"`
+	LatestSeq uint64             `json:"latestSeq"`
+	Reset     bool               `json:"reset"`
+	Entries   []coreLiveLogEntry `json:"entries"`
+}
+
+func (a *Application) handleNodesLogs(w http.ResponseWriter, r *http.Request) {
+	upstream, err := a.activeNodesUpstream()
+	if err != nil {
+		writeJSON(w, http.StatusConflict, errorResponse{Error: err.Error()})
+		return
+	}
+	var since uint64
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since")); rawSince != "" {
+		parsed, parseErr := strconv.ParseUint(rawSince, 10, 64)
+		if parseErr != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "无效的日志游标参数"})
+			return
+		}
+		since = parsed
+	}
+	limit := coreLiveLogDefaultLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, parseErr := strconv.Atoi(rawLimit)
+		if parseErr != nil || parsed <= 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "无效的日志条数上限"})
+			return
+		}
+		limit = min(parsed, coreLiveLogCapacity)
+	}
+	entries, latestSeq, reset := a.liveLogBuffer().Snapshot(since, limit)
+	writeJSON(w, http.StatusOK, nodesLogsResponse{
+		Mode:      upstream.mode,
+		LatestSeq: latestSeq,
+		Reset:     reset,
+		Entries:   entries,
+	})
+}
+
+type nodesRuleItem struct {
+	Index   int    `json:"index"`
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+	Proxy   string `json:"proxy"`
+	Size    int    `json:"size,omitempty"`
+}
+
+type nodesRulesResponse struct {
+	Mode      string          `json:"mode"`
+	Total     int             `json:"total"`
+	Matched   int             `json:"matched"`
+	Truncated bool            `json:"truncated"`
+	Types     []string        `json:"types"`
+	Proxies   []string        `json:"proxies"`
+	Rules     []nodesRuleItem `json:"rules"`
+}
+
+func (a *Application) handleNodesRules(w http.ResponseWriter, r *http.Request) {
+	upstream, err := a.activeNodesUpstream()
+	if err != nil {
+		writeJSON(w, http.StatusConflict, errorResponse{Error: err.Error()})
+		return
+	}
+	status, raw, err := upstream.doJSON(r.Context(), http.MethodGet, "/rules", nil, 5*time.Second)
+	if err != nil || status != http.StatusOK {
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "无法读取当前内核规则列表"})
+		return
+	}
+	var payload struct {
+		Rules []struct {
+			Type    string `json:"type"`
+			Payload string `json:"payload"`
+			Proxy   string `json:"proxy"`
+			Size    int    `json:"size"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "内核返回的规则数据格式无效"})
+		return
+	}
+	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	typeFilter := strings.TrimSpace(r.URL.Query().Get("type"))
+	proxyFilter := strings.TrimSpace(r.URL.Query().Get("proxy"))
+
+	typeSet := map[string]bool{}
+	proxySet := map[string]bool{}
+	matched := 0
+	items := make([]nodesRuleItem, 0, min(len(payload.Rules), nodesMaxRules))
+	for i, rule := range payload.Rules {
+		rType := strings.TrimSpace(rule.Type)
+		rPayload := strings.TrimSpace(rule.Payload)
+		rProxy := strings.TrimSpace(rule.Proxy)
+		if rType != "" {
+			typeSet[rType] = true
+		}
+		if rProxy != "" {
+			proxySet[rProxy] = true
+		}
+		if typeFilter != "" && !strings.EqualFold(rType, typeFilter) {
+			continue
+		}
+		if proxyFilter != "" && rProxy != proxyFilter {
+			continue
+		}
+		if query != "" {
+			if !strings.Contains(strings.ToLower(rType), query) &&
+				!strings.Contains(strings.ToLower(rPayload), query) &&
+				!strings.Contains(strings.ToLower(rProxy), query) {
+				continue
+			}
+		}
+		matched++
+		if len(items) < nodesMaxRules {
+			items = append(items, nodesRuleItem{
+				Index:   i + 1,
+				Type:    rType,
+				Payload: rPayload,
+				Proxy:   rProxy,
+				Size:    rule.Size,
+			})
+		}
+	}
+	types := make([]string, 0, len(typeSet))
+	for t := range typeSet {
+		types = append(types, t)
+	}
+	sort.Strings(types)
+	proxies := make([]string, 0, len(proxySet))
+	for p := range proxySet {
+		proxies = append(proxies, p)
+	}
+	sort.Strings(proxies)
+	writeJSON(w, http.StatusOK, nodesRulesResponse{
+		Mode:      upstream.mode,
+		Total:     len(payload.Rules),
+		Matched:   matched,
+		Truncated: matched > len(items),
+		Types:     types,
+		Proxies:   proxies,
+		Rules:     items,
 	})
 }

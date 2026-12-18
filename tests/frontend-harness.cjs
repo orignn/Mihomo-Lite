@@ -49,11 +49,13 @@ function fixture(options = {}) {
   const views = tabs.map(tab => { const view = get(tab.dataset.view); view.id = tab.dataset.view; return view; });
   get('ruleForm').style.display = 'none';
   // Use the shipped radio options so VM state tests exercise the migrated controls.
-  for (const id of ['themeToggle', 'connectionMode']) {
+  for (const id of ['themeToggle', 'connectionMode', 'nodesSubToggle']) {
     const group = page.match(new RegExp('<div[^>]+id="' + id + '"[^>]*>([\\s\\S]*?)</div>'))?.[1];
     if (!group) throw new Error('Missing segmented group: ' + id);
     for (const [, attributes] of group.matchAll(/<input\b([^>]+)>/g)) {
-      const radio = new Element('input');
+      const radioId = attributes.match(/\bid="([^"]+)"/)?.[1] || '';
+      const radio = new Element('input', doc);
+      if (radioId) { radio.id = radioId; elements.set(radioId, radio); }
       for (const name of ['type', 'name', 'value']) radio[name] = attributes.match(new RegExp('\\b' + name + '="([^"]+)"'))?.[1] || '';
       radio.checked = /\bchecked\b/.test(attributes); radio.disabled = /\bdisabled\b/.test(attributes);
       get(id).appendChild(radio);
@@ -69,7 +71,7 @@ function fixture(options = {}) {
   Object.assign(doc, { documentElement: root, body: get('body'), addEventListener: (name, callback) => documentListeners.set(name, callback), getElementById: get, querySelectorAll: selector => selector === '.tab' ? tabs : selector === '.view' ? views : [], querySelector: () => null, createElement: tag => { const element = new Element(tag, doc); if (tag === 'a') element.click = () => downloads.push(element); return element; }, createElementNS: (namespace, tag) => new Element(tag, doc), createDocumentFragment: () => new Element('fragment', doc) });
   const context = vm.createContext({
     matchMedia: query => query === '(prefers-color-scheme: dark)' ? media : { matches: query.includes('pointer: coarse') ? !!options.coarseNarrow : true, addEventListener() {}, addListener() {} },
-    document: doc, location, TextEncoder, history: { replaceState: (_state, _title, hash) => { location.hash = hash; } },
+    document: doc, location, TextEncoder, URLSearchParams, history: { replaceState: (_state, _title, hash) => { location.hash = hash; } },
     localStorage: { get length() { return storage.size; }, key: index => [...storage.keys()][index] ?? null, getItem: key => { if (options.storageDisabled) throw new Error('storage disabled'); return storage.get(key) ?? null; }, setItem: (key, value) => { if (server.failStorage) throw new Error('quota'); storage.set(key, value); }, removeItem: key => { if (server.failStorage) throw new Error('storage disabled'); storage.delete(key); } },
     addEventListener: (name, callback) => eventListeners.set(name, callback),
     EventSource: class { constructor(){eventSource=this} addEventListener(name, callback) { listeners.set(name, callback); } },

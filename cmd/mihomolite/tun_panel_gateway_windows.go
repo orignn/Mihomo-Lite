@@ -332,6 +332,53 @@ func (g *tunPanelGateway) ready(ctx context.Context) bool {
 	return json.Unmarshal(data, &version) == nil && version.Version != ""
 }
 
+// closeConnections asks the process-owned core to close active sessions before
+// tearing down TUN so Wintun session teardown does not stall on live flows.
+// Called only on the helper shutdown path; never exposed through ServeHTTP.
+func (g *tunPanelGateway) closeConnections(ctx context.Context) bool {
+	if g == nil || g.backendPort == 0 || g.backendSecret == "" || g.transport == nil {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, tunCloseConnectionsTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, "http://127.0.0.1:"+strconv.Itoa(g.backendPort)+"/connections", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+g.backendSecret)
+	response, err := g.transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	return response.StatusCode >= 200 && response.StatusCode < 300
+}
+
+// disableTun asks the process-owned core to tear down its Wintun adapter and
+// routes cleanly before process termination. It is called only on the helper
+// shutdown path and is never exposed through the panel gateway HTTP handler.
+func (g *tunPanelGateway) disableTun(ctx context.Context) bool {
+	if g == nil || g.backendPort == 0 || g.backendSecret == "" || g.transport == nil {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, tunDisableTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPatch, "http://127.0.0.1:"+strconv.Itoa(g.backendPort)+"/configs", bytes.NewReader([]byte(`{"tun":{"enable":false}}`)))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+g.backendSecret)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := g.transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	return response.StatusCode >= 200 && response.StatusCode < 300
+}
+
 func (g *tunPanelGateway) Close() error {
 	if g == nil {
 		return nil

@@ -36,6 +36,7 @@ var (
 	tunGetRoutes   = tunIPHelper.NewProc("GetIpForwardTable2")
 	tunFreeRoutes  = tunIPHelper.NewProc("FreeMibTable")
 	tunIndexToLUID = tunIPHelper.NewProc("ConvertInterfaceIndexToLuid")
+	tunLUIDToGUID  = tunIPHelper.NewProc("ConvertInterfaceLuidToGuid")
 )
 
 // A zero LUID searches only for the fixed TUN default-route fingerprint.
@@ -63,15 +64,119 @@ func tunRouteState(luid uint64) (present, defaultV4 bool, err error) {
 	return present, defaultV4, nil
 }
 
+const tunOperStatusNotPresent = 6 // IF_OPER_STATUS.IfOperStatusNotPresent
+
+func tunAdapterPresenceRelevant(operStatus uint32) bool {
+	return operStatus != tunOperStatusNotPresent
+}
+
+func tunLUIDRecycledByOther(id tunSessionIdentity, currentGUID string) bool {
+	return id.luid != 0 && validTunGUID(id.guid) && validTunGUID(currentGUID) && !strings.EqualFold(id.guid, currentGUID)
+}
+
+func tunLUIDRecycledByOtherAdapter(id tunSessionIdentity) bool {
+	if id.luid == 0 || !validTunGUID(id.guid) {
+		return false
+	}
+	currentGUID, err := tunInterfaceLUIDToGUID(id.luid)
+	if err != nil {
+		return false
+	}
+	return tunLUIDRecycledByOther(id, currentGUID)
+}
+
 // net.Interfaces omits interfaces that are no longer bound to TCP/IP. For
-// cleanup and conflict checks, include those interfaces by name or saved LUID.
+// cleanup and conflict checks, inspect present adapters first, then check
+// non-TCP/IP interfaces while skipping IfOperStatusNotPresent tombstones and
+// NDIS filter sub-interfaces whose underlying Wintun PnP device is already gone.
 func tunAdapterExists(adapter string, luid uint64, otherTun bool) (bool, error) {
 	match, err := findTunAdapter(tunSessionIdentity{adapter: adapter, luid: luid}, otherTun)
 	return match.kind != 0, err
 }
 
-func findTunAdapter(id tunSessionIdentity, otherTun bool) (tunAdapterMatch, error) {
+func findTunAdapterWithFlags(id tunSessionIdentity, otherTun bool, includeAll bool) (tunAdapterMatch, error) {
 	var empty tunAdapterMatch
+	flags := uint32(windows.GAA_FLAG_SKIP_UNICAST | windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER)
+	if includeAll {
+		flags |= windows.GAA_FLAG_INCLUDE_ALL_INTERFACES
+	}
+	size := uint32(16 << 10)
+	for range 4 {
+		if size == 0 || size > 4<<20 {
+			break
+		}
+		buffer := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buffer[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
+		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			continue
+		}
+		if errors.Is(err, windows.ERROR_NO_DATA) {
+			return empty, nil
+		}
+		if err != nil {
+			return empty, err
+		}
+		for a := first; a != nil; a = a.Next {
+			if !tunAdapterPresenceRelevant(a.OperStatus) {
+				continue
+			}
+			name := windows.UTF16PtrToString(a.FriendlyName)
+			adapterGUID := strings.TrimSpace(windows.BytePtrToString(a.AdapterName))
+			match := matchTunAdapterWithGUID(id, name, a.Luid, adapterGUID, otherTun)
+			if match.kind == 0 {
+				continue
+			}
+			if includeAll {
+				// Entries visible ONLY via GAA_FLAG_INCLUDE_ALL_INTERFACES can be
+				// stale NDIS tombstones or LWF filter sub-interfaces (e.g., Npcap)
+				// left after Wintun already deleted SWD\WINTUN\{GUID}. Confirm a
+				// live PnP device before treating it as a still-present adapter.
+				if present, pnpErr := isWintunDevicePresent(adapterGUID); pnpErr == nil && !present {
+					continue
+				}
+			}
+			return match, nil
+		}
+		return empty, nil
+	}
+	return empty, errors.New("无法确认 TUN 适配器")
+}
+
+func findTunAdapter(id tunSessionIdentity, otherTun bool) (tunAdapterMatch, error) {
+	match, err := findTunAdapterWithFlags(id, otherTun, false)
+	if err != nil || match.kind != 0 {
+		return match, err
+	}
+	return findTunAdapterWithFlags(id, otherTun, true)
+}
+
+func tunInterfaceLUIDToGUID(luid uint64) (string, error) {
+	if luid == 0 {
+		return "", errors.New("无效的 TUN 接口 LUID")
+	}
+	var guid windows.GUID
+	code, _, _ := tunLUIDToGUID.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&guid)))
+	if code != 0 {
+		return "", errors.New("无法解析 TUN 接口 GUID")
+	}
+	text := strings.TrimSpace(guid.String())
+	if !validTunGUID(text) {
+		return "", errors.New("TUN 接口 GUID 格式无效")
+	}
+	return text, nil
+}
+
+// findTunAdapterExactGUID resolves the Windows NetCfgInstanceId GUID only when
+// the exact session adapter name, saved LUID, and LUID->GUID conversion all agree.
+func findTunAdapterExactGUID(id tunSessionIdentity) (string, error) {
+	if !id.valid() {
+		return "", errors.New("TUN 会话身份无效")
+	}
+	luidGUID, err := tunInterfaceLUIDToGUID(id.luid)
+	if err != nil {
+		return "", err
+	}
 	size := uint32(16 << 10)
 	for range 4 {
 		if size == 0 || size > 4<<20 {
@@ -84,20 +189,28 @@ func findTunAdapter(id tunSessionIdentity, otherTun bool) (tunAdapterMatch, erro
 			continue
 		}
 		if errors.Is(err, windows.ERROR_NO_DATA) {
-			return empty, nil
+			return "", nil
 		}
 		if err != nil {
-			return empty, err
+			return "", err
 		}
 		for a := first; a != nil; a = a.Next {
-			name := windows.UTF16PtrToString(a.FriendlyName)
-			if match := matchTunAdapter(id, name, a.Luid, otherTun); match.kind != 0 {
-				return match, nil
+			if a.Luid != id.luid {
+				continue
 			}
+			name := windows.UTF16PtrToString(a.FriendlyName)
+			if !strings.EqualFold(name, id.adapter) {
+				continue
+			}
+			adapterGUID := strings.TrimSpace(windows.BytePtrToString(a.AdapterName))
+			if !validTunGUID(adapterGUID) || !strings.EqualFold(adapterGUID, luidGUID) {
+				return "", errors.New("TUN 适配器 GUID 核验不一致")
+			}
+			return luidGUID, nil
 		}
-		return empty, nil
+		return "", nil
 	}
-	return empty, errors.New("无法确认 TUN 适配器")
+	return "", errors.New("无法定位 TUN 适配器 GUID")
 }
 
 func readTunInterfaces(adapter string, conflicts bool) (luid uint64, addressReady, found bool, err error) {

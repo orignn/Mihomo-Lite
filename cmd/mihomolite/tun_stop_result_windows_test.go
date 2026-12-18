@@ -119,7 +119,7 @@ func TestTunStopMetadataLifecycleEligibility(t *testing.T) {
 		{"manual adapter", uint32(tunCleanupAdapterPresent.exitCode()), true, true, true, true, true},
 		{"unexpected adapter", uint32(tunCleanupAdapterPresent.exitCode()), true, false, true, true, false},
 		{"before ready", uint32(tunCleanupAdapterPresent.exitCode()), false, true, true, false, false},
-		{"adapter and routes", uint32((tunCleanupAdapterPresent | tunCleanupRoutesPresent).exitCode()), true, true, true, true, false},
+		{"adapter and routes", uint32((tunCleanupAdapterPresent | tunCleanupRoutesPresent).exitCode()), true, true, true, true, true},
 		{"adapter and query error", uint32((tunCleanupAdapterPresent | tunCleanupRoutesQuery).exitCode()), true, true, true, true, false},
 		{"core not confirmed", uint32((tunCleanupAdapterPresent | tunCleanupCore).exitCode()), true, true, true, false, false},
 		{"stage not confirmed", uint32((tunCleanupAdapterPresent | tunCleanupStage).exitCode()), true, true, true, false, false},
@@ -152,6 +152,10 @@ func TestTunStopMetadataLifecycleEligibility(t *testing.T) {
 				a.mu.Unlock()
 				if locked != tc.locked || recheck != tc.recheck || background != tc.bg {
 					t.Fatalf("lock=%t recheck=%t background=%t; want %t %t %t", locked, recheck, background, tc.locked, tc.recheck, tc.bg)
+				}
+				st := a.State()
+				if st.TunCleanupPending != (tc.locked && tc.bg) || st.TunCleanupBlocked != (tc.locked && !tc.bg) {
+					t.Fatalf("state cleanup flags pending=%t blocked=%t; want %t %t", st.TunCleanupPending, st.TunCleanupBlocked, tc.locked && tc.bg, tc.locked && !tc.bg)
 				}
 				if a.connectionPolicy.wanted || a.connectionPolicy.waiting || a.connectionPolicy.attempting {
 					t.Fatal("exit diagnostics created connection intent")
@@ -208,7 +212,7 @@ func TestTunStopMetadataObservationKeepsConsecutiveCleanRule(t *testing.T) {
 			tunLifecycleRequireNoProxyWrites(t, proxy)
 		})
 	}
-	if tunGracefulStopMillis != 3000 || tunForcedStopMillis != 1600 || tunNetworkCleanupWait != 8*time.Second || tunHelperCleanupWait != 16*time.Second || tunDeferredCleanupWait != 30*time.Second {
+	if tunGracefulStopMillis != 3000 || tunForcedStopMillis != 1600 || tunNetworkCleanupWait != 10*time.Second || tunHelperCleanupWait != 24*time.Second || tunDeferredCleanupWait != 90*time.Second {
 		t.Fatal("diagnostics must not change stop or cleanup deadlines")
 	}
 }

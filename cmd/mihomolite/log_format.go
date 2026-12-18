@@ -133,18 +133,18 @@ func alignedLogRecord(t time.Time, level, message string) string {
 var coreLogfmt = regexp.MustCompile(`^time=("[^"\\]+"|[^\s"\\]+)[ \t]+level=([a-zA-Z]+)[ \t]+msg=("(?:[^"\\]|\\.)*"|[^\s"\\]*)$`)
 var alignedCoreFailure = regexp.MustCompile(`(?m)^\d{2}:\d{2}:\d{2}\.\d{3}  (?:ERROR|FATAL|PANIC)  `)
 
-func alignCoreLogRecord(raw []byte) (string, bool) {
+func parseCoreLogRecord(raw []byte) (time.Time, string, string, bool) {
 	if !bytes.HasPrefix(raw, []byte("time=")) {
-		return "", false
+		return time.Time{}, "", "", false
 	}
 	fields := coreLogfmt.FindSubmatch(raw)
 	if fields == nil {
-		return "", false
+		return time.Time{}, "", "", false
 	}
 	timestamp := strings.Trim(string(fields[1]), `"`)
 	t, err := time.Parse(time.RFC3339Nano, timestamp)
 	if err != nil {
-		return "", false
+		return time.Time{}, "", "", false
 	}
 	level := strings.ToUpper(string(fields[2]))
 	switch level {
@@ -152,13 +152,21 @@ func alignCoreLogRecord(raw []byte) (string, bool) {
 		level = "WARN"
 	case "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "PANIC":
 	default:
-		return "", false
+		return time.Time{}, "", "", false
 	}
 	message := string(fields[3])
 	if strings.HasPrefix(message, `"`) {
 		message, err = strconv.Unquote(message)
 	}
 	if err != nil || !plainLogMessage(message) {
+		return time.Time{}, "", "", false
+	}
+	return t, level, message, true
+}
+
+func alignCoreLogRecord(raw []byte) (string, bool) {
+	t, level, message, ok := parseCoreLogRecord(raw)
+	if !ok {
 		return "", false
 	}
 	return alignedLogRecord(t, level, message), true
@@ -172,6 +180,7 @@ const coreLogLineLimit = 64 << 10
 // line must not be mistaken for a fresh logfmt record.
 type coreLogWriter struct {
 	w        io.Writer
+	onEntry  func(time.Time, string, string)
 	pending  []byte
 	verbatim bool
 }
@@ -231,8 +240,16 @@ func (w *coreLogWriter) writeLine(line []byte) error {
 		body = bytes.TrimSuffix(body[:len(body)-1], []byte{'\r'})
 		end = "\r\n"
 	}
-	if formatted, ok := alignCoreLogRecord(body); ok {
-		return writeLogText(w.w, formatted+end)
+	if t, level, message, ok := parseCoreLogRecord(body); ok {
+		if w.onEntry != nil {
+			w.onEntry(t, level, message)
+		}
+		return writeLogText(w.w, alignedLogRecord(t, level, message)+end)
+	}
+	if w.onEntry != nil {
+		if raw := strings.TrimSpace(string(body)); raw != "" {
+			w.onEntry(time.Now(), "INFO", raw)
+		}
 	}
 	_, err := w.writeRaw(line)
 	return err

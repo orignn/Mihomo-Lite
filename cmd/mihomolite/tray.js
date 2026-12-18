@@ -102,6 +102,8 @@
       retryActive: !tun && (retry.waiting || retry.active), retryWaiting: !tun && retry.waiting,
       retryExhausted: !tun && retry.exhausted === true,
       proxyIssue: !tun && !!text(raw.proxyError), connectionIssue: !!text(raw.connectionError),
+      tunCleanupPending: tun && raw.tunCleanupPending === true,
+      tunCleanupBlocked: tun && raw.tunCleanupBlocked === true,
       diagnosticIssue: !!text(raw.lastError) || (!tun && !!text(retry.error)),
       componentIssue: raw.coreReady === false || (!tun && raw.panelReady === false),
       settings: Object.fromEntries(settingKeys.map(key => [key, boolean(raw[key])])),
@@ -146,6 +148,8 @@
     if (s.retryActive) return ['retrying', '正在自动重连', 'warn'];
     if (choice.kind === 'cancel-tun') return ['tun-starting', '正在启动 TUN', 'warn'];
     if (s.busy) return ['busy', '处理中…', 'warn'];
+    if (s.tunCleanupPending) return ['busy', 'TUN 回收中…', 'warn'];
+    if (s.tunCleanupBlocked) return ['attention', 'TUN 清理待确认', 'warn'];
     if (s.proxyIssue) return ['attention', '系统代理待检查', 'warn'];
     if (s.connectionIssue) return ['attention', s.tun ? 'TUN 待检查' : '连接待检查', 'warn'];
     if (s.retryExhausted) return ['attention', '自动重连已停止', 'warn'];
@@ -179,6 +183,7 @@
     setText(ui.portInfo, !s ? '仅监听本机' : s.tun ? 'TUN 虚拟网卡模式' :
       s.running && s.mixedPort ? `混合端口：127.0.0.1:${s.mixedPort}` : '连接就绪后显示本机混合端口');
     setText(ui.stateHint, !s && outage ? '管理服务状态待确认。请检查启动器，勿据此判断代理已恢复。' :
+      s?.tunCleanupPending ? 'TUN 内核已退出，正在后台确认虚拟网卡回收；确认后自动解除锁止。' :
       kind === 'attention' || s?.diagnosticIssue ? inspectMessage : '');
     setText(ui.footText, !s ? '仅监听本机' : s.tun ? '仅监听本机 · TUN 连接需按 Windows 提示确认' : '仅监听本机 · 系统代理模式');
 

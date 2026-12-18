@@ -26,6 +26,7 @@ type Application struct {
 	dataDir  string
 	logsDir  string
 	logs     *sessionLogSet
+	liveLogs *coreLiveLogBuffer
 	config   *Settings
 	logger   *slog.Logger
 	logStore *LogStore
@@ -316,8 +317,11 @@ func (a *Application) stateLocked() State {
 	return State{
 		RuntimeSettings: a.runtimeSettingsLocked(),
 		ConnectionRetry: a.connectionRetryStateLocked(),
-		ConnectionMode:  mode, TunEnabled: running && a.core.tun != nil && a.core.ready && !a.core.stopping,
-		CanRepairTun: a.canRepairTunLocked(), TunSetupRunning: a.tunSetupRunning,
+		ConnectionMode:    mode,
+		TunEnabled:        running && a.core.tun != nil && a.core.ready && !a.core.stopping,
+		TunCleanupPending: mode == connectionModeTun && a.tunCleanupUnconfirmed && a.tunCleanupDeferred.valid(),
+		TunCleanupBlocked: mode == connectionModeTun && a.tunCleanupUnconfirmed && !a.tunCleanupDeferred.valid(),
+		CanRepairTun:      a.canRepairTunLocked(), TunSetupRunning: a.tunSetupRunning,
 		Running: running, PID: a.corePID, Busy: a.operation,
 		ProxyEnabled: running && mode == connectionModeSystem && a.proxyOn, ProxyError: proxyError,
 		ConfigName: a.config.ConfigName, HasConfig: a.savedFileState.hasConfig,
@@ -445,6 +449,8 @@ func (a *Application) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/nodes/select", a.handleNodesSelect)
 	mux.HandleFunc("POST /api/nodes/delay", a.handleNodesDelay)
 	mux.HandleFunc("GET /api/nodes/connections", a.handleNodesConnections)
+	mux.HandleFunc("GET /api/nodes/logs", a.handleNodesLogs)
+	mux.HandleFunc("GET /api/nodes/rules", a.handleNodesRules)
 	mux.HandleFunc("GET /api/settings", a.handleSettings)
 	mux.HandleFunc("PUT /api/settings", a.handleSettings)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

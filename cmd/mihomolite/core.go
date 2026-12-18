@@ -26,6 +26,8 @@ type coreSession struct {
 	pid              int
 	done             chan struct{}
 	exitErr          error // Written before done closes.
+	logCancel        context.CancelFunc
+	logDone          chan struct{}
 	// Guarded by Application.mu; claim proxy cleanup exactly once per session.
 	proxyStarted bool
 	ready        bool
@@ -202,7 +204,8 @@ func (a *Application) startCore() (startErr error) {
 		_ = logFile.Close()
 		return fmt.Errorf("无法写入内核日志文件头: %w", err)
 	}
-	output := &coreLogWriter{w: logFile}
+	a.liveLogBuffer().Reset()
+	output := &coreLogWriter{w: logFile, onEntry: a.liveLogBuffer().Append}
 	cmd := exec.Command(filepath.Join(a.baseDir, "runtime", coreExecutable), "-d", a.dataDir, "-f", runtimePath)
 	cmd.Dir = a.baseDir
 	cmd.SysProcAttr = hiddenProcessAttrs()

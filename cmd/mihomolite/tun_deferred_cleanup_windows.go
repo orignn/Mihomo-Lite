@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	tunDeferredCleanupWait = 30 * time.Second
+	tunDeferredCleanupWait = 90 * time.Second
 	tunDeferredCleanupPoll = 500 * time.Millisecond
 	tunCleanupObserved     = "后台复查已确认：本次 TUN 网卡与路由均无残留。已解除锁止，未自动重连。"
 )

@@ -16,9 +16,10 @@ func TestTunDeferredCleanupEligibility(t *testing.T) {
 		want            bool
 	}{
 		{"manual adapter only", true, true, tunCleanupAdapterPresent, true},
+		{"manual routes only", true, true, tunCleanupRoutesPresent, true},
+		{"routes also present", true, true, tunCleanupAdapterPresent | tunCleanupRoutesPresent, true},
 		{"unexpected exit", true, false, tunCleanupAdapterPresent, false},
 		{"before readiness", false, true, tunCleanupAdapterPresent, false},
-		{"routes also present", true, true, tunCleanupAdapterPresent | tunCleanupRoutesPresent, false},
 		{"query failed", true, true, tunCleanupAdapterPresent | tunCleanupRoutesQuery, false},
 		{"core exit unknown", true, true, tunCleanupAdapterPresent | tunCleanupCore, false},
 		{"stage unknown", true, true, tunCleanupAdapterPresent | tunCleanupStage, false},

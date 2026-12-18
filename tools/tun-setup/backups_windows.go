@@ -74,11 +74,28 @@ func openBackupFile(path string, trusted, deleting bool) (*os.File, error) {
 		return nil, err
 	}
 	var info windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &info) != nil || info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_READONLY) != 0 || info.NumberOfLinks != 1 || trusted && !trustedACL(h, false) {
+	if windows.GetFileInformationByHandle(h, &info) != nil || info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_READONLY) != 0 || info.NumberOfLinks != 1 || trusted && !trustedBackupACL(h) {
 		windows.CloseHandle(h)
 		return nil, errBackup
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+func openBackupDir(path string, trusted bool) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, errBackup
+	}
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return 0, err
+	}
+	var info windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(h, &info) != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || trusted && !trustedBackupACL(h) {
+		windows.CloseHandle(h)
+		return 0, errBackup
+	}
+	return h, nil
 }
 
 func backupFileRecord(name string, f *os.File) (releaseFile, error) {
@@ -141,7 +158,20 @@ func recordBackupReceipt(stage, version string, before map[string]bool, hashes m
 	if err != nil {
 		return err
 	}
-	return write(filepath.Join(stage, backupReceiptName), raw)
+	markerPath := filepath.Join(stage, backupReceiptName)
+	if err := write(markerPath, raw); err != nil {
+		return err
+	}
+	if trusted {
+		// Allow Users read-only browsing of completed backups so Windows File
+		// Explorer does not prompt to grant permanent FullControl ACEs.
+		for _, path := range []string{stage, filepath.Join(stage, setupName), markerPath} {
+			if err := setInstalledACL(path); err != nil {
+				return errBackup
+			}
+		}
+	}
+	return nil
 }
 
 func openSuccessfulBackup(stage string, trusted, deleting bool) (_ *backupSnapshot, err error) {
@@ -154,8 +184,11 @@ func openSuccessfulBackup(stage string, trusted, deleting bool) (_ *backupSnapsh
 			b.close()
 		}
 	}()
-	if _, err = b.directory.open(stage, true, trusted, false); err != nil {
+	if dirHandle, openErr := openBackupDir(stage, trusted); openErr != nil {
+		err = openErr
 		return nil, err
+	} else {
+		b.directory.handles = append(b.directory.handles, dirHandle)
 	}
 	marker, err := openBackupFile(filepath.Join(stage, backupReceiptName), trusted, deleting)
 	if err != nil {
@@ -231,7 +264,7 @@ func removeSuccessfulBackupWith(stage string, trusted bool, dispose func(windows
 	}
 	b.directory.handles = append(b.directory.handles, h)
 	var actual windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &actual) != nil || actual.VolumeSerialNumber != original.VolumeSerialNumber || actual.FileIndexHigh != original.FileIndexHigh || actual.FileIndexLow != original.FileIndexLow || actual.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || actual.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || trusted && !trustedACL(h, false) {
+	if windows.GetFileInformationByHandle(h, &actual) != nil || actual.VolumeSerialNumber != original.VolumeSerialNumber || actual.FileIndexHigh != original.FileIndexHigh || actual.FileIndexLow != original.FileIndexLow || actual.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || actual.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || trusted && !trustedBackupACL(h) {
 		return errBackup
 	}
 	// The marker goes last. A failed/partial cleanup cannot authenticate again.

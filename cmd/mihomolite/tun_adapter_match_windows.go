@@ -16,14 +16,25 @@ const (
 type tunAdapterMatch struct {
 	name string
 	kind tunAdapterMatchKind
+	luid uint64
 }
 
 func matchTunAdapter(id tunSessionIdentity, name string, luid uint64, otherTun bool) tunAdapterMatch {
+	return matchTunAdapterWithGUID(id, name, luid, "", otherTun)
+}
+
+func matchTunAdapterWithGUID(id tunSessionIdentity, name string, luid uint64, adapterGUID string, otherTun bool) tunAdapterMatch {
 	var kind tunAdapterMatchKind
 	if strings.EqualFold(name, id.adapter) {
 		kind |= tunByName
 	}
-	if id.luid != 0 && luid == id.luid {
+	luidMatches := id.luid != 0 && luid == id.luid
+	if luidMatches && id.guid != "" && validTunGUID(adapterGUID) && !strings.EqualFold(adapterGUID, id.guid) {
+		// Windows reuses Wintun NetLuidIndex slots across consecutive adapters;
+		// a different InterfaceGuid proves this LUID now belongs to another adapter.
+		luidMatches = false
+	}
+	if luidMatches {
 		kind |= tunByLUID
 	}
 	if kind == 0 && otherTun && len(name) >= len(tunAdapterPrefix) && strings.EqualFold(name[:len(tunAdapterPrefix)], tunAdapterPrefix) {
@@ -32,7 +43,7 @@ func matchTunAdapter(id tunSessionIdentity, name string, luid uint64, otherTun b
 	if kind == 0 {
 		return tunAdapterMatch{}
 	}
-	return tunAdapterMatch{name: name, kind: kind}
+	return tunAdapterMatch{name: name, kind: kind, luid: luid}
 }
 
 func displayTunAdapterName(name string) string {

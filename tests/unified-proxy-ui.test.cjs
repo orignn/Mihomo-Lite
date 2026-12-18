@@ -24,3 +24,168 @@ test('stable policy must actually appear among available targets', async () => {
  const {context,get} = configured({rules:[],policies:['DIRECT','REJECT'],unifiedPolicy:unified,running:true});
  await context.loadRules(); context.showRuleForm(); assert.equal(get('rulePolicy').value,'');
 });
+
+test('nodesView live logs tab renders TUN logs, filters level/query, and clears view', async () => {
+ let logCalls = 0;
+ const {context,get} = fixture({
+  request: async route => {
+   if (route === '/api/rules') return { ok: true, json: async () => ({ rules: [{ id: 'r1', type: 'DOMAIN-SUFFIX', value: 'github.com', policy: '统一代理', enabled: true }] }) };
+   if (route.startsWith('/api/nodes/logs')) {
+    logCalls++;
+    if (logCalls === 1) {
+     return {
+      ok: true,
+      json: async () => ({
+       mode: 'tun',
+       latestSeq: 2,
+       reset: false,
+       entries: [
+        { seq: 1, time: '21:10:01.100', level: 'INFO', payload: '[TCP] 198.18.0.1:50000 --> api.github.com:443 match DOMAIN-SUFFIX(github.com) using 统一代理[香港 01]' },
+        { seq: 2, time: '21:10:02.200', level: 'ERROR', payload: 'dial tcp 198.51.100.1:443: i/o timeout' }
+       ]
+      })
+     };
+    }
+    return {
+     ok: true,
+     json: async () => ({
+      mode: 'tun',
+      latestSeq: 3,
+      reset: false,
+      entries: [
+       { seq: 3, time: '21:10:03.300', level: 'WARN', payload: 'dns fallback activated' }
+      ]
+     })
+    };
+   }
+   return undefined;
+  }
+ });
+ context.applyState({ running: true, busy: false, connectionMode: 'tun', tunEnabled: true, hasPanelURL: true, panelURL: 'http://127.0.0.1:19090/tun-panel/' });
+ context.showView('nodesView');
+ get('nodesTabLogs').checked = true;
+ get('nodesTabProxies').checked = false;
+ get('nodesSubToggle').onchange();
+ await new Promise(r => setImmediate(r));
+ assert.equal(get('nodesLogsPane').hidden, false);
+ assert.equal(get('nodesProxiesPane').hidden, true);
+ assert.match(get('nodesLogSummary').textContent, /TUN 模式/);
+ assert.match(get('nodesLogSummary').textContent, /共 2 条内核日志/);
+
+ // Incremental poll appends seq 3
+ await context.loadNodesLogs(false);
+ assert.match(get('nodesLogSummary').textContent, /共 3 条内核日志/);
+ assert.equal(get('nodesLogViewport').querySelectorAll('.log-row').length, 3);
+ assert.equal(get('nodesLogViewport').querySelectorAll('.core-log-hit').length, 1);
+
+ // Search filter narrows visible entries in both summary and DOM rows
+ get('nodesLogSearch').value = 'github.com';
+ get('nodesLogSearch').oninput();
+ assert.match(get('nodesLogSummary').textContent, /匹配 1 \/ 3 条/);
+ assert.equal(get('nodesLogViewport').querySelectorAll('.log-row').length, 1);
+
+ // Level filter updates rendered DOM rows properly even with active custom rules
+ get('nodesLogSearch').value = '';
+ const errBtn = { dataset: { level: 'error' }, setAttribute() {} };
+ get('nodesLogLevelFilter').onclick({ target: { closest: () => errBtn } });
+ assert.match(get('nodesLogSummary').textContent, /匹配 1 \/ 3 条/);
+ assert.equal(get('nodesLogViewport').querySelectorAll('.log-row').length, 1);
+ const allBtn = { dataset: { level: 'all' }, setAttribute() {} };
+ get('nodesLogLevelFilter').onclick({ target: { closest: () => allBtn } });
+ assert.equal(get('nodesLogViewport').querySelectorAll('.log-row').length, 3);
+
+ // Clear view hides entries <= latestSeq without deleting backend logs
+ get('nodesLogClearBtn').onclick();
+ assert.match(get('nodesLogSummary').textContent, /共 0 条内核日志/);
+ assert.equal(get('nodesLogViewport').querySelectorAll('.log-row').length, 0);
+});
+
+test('nodesView rules tab loads active kernel rules with index and query filtering', async () => {
+ const seenRoutes = [];
+ const {context,get} = fixture({
+  request: async route => {
+   if (route.startsWith('/api/nodes/rules')) {
+    seenRoutes.push(route);
+    return {
+     ok: true,
+     json: async () => ({
+      mode: 'tun',
+      total: 3,
+      matched: route.includes('q=openai') ? 1 : 3,
+      truncated: false,
+      types: ['DOMAIN-SUFFIX', 'MATCH', 'RULE-SET'],
+      proxies: ['DIRECT', 'REJECT', '统一代理'],
+      rules: route.includes('q=openai')
+       ? [{ index: 2, type: 'DOMAIN-SUFFIX', payload: 'openai.com', proxy: '统一代理', size: 0 }]
+       : [
+          { index: 1, type: 'RULE-SET', payload: 'reject-list', proxy: 'REJECT', size: 1200 },
+          { index: 2, type: 'DOMAIN-SUFFIX', payload: 'openai.com', proxy: '统一代理', size: 0 },
+          { index: 3, type: 'MATCH', payload: '', proxy: 'DIRECT', size: 0 }
+         ]
+     })
+    };
+   }
+   return undefined;
+  }
+ });
+ context.applyState({ running: true, busy: false, connectionMode: 'tun', tunEnabled: true });
+ context.showView('nodesView');
+ get('nodesTabRules').checked = true;
+ get('nodesTabProxies').checked = false;
+ get('nodesSubToggle').onchange();
+ await new Promise(r => setImmediate(r));
+ assert.equal(get('nodesRulesPane').hidden, false);
+ assert.match(get('nodesRulesSummary').textContent, /共 3 条生效规则/);
+ const rowsAll = get('nodesRulesList').querySelectorAll('.nodes-rule-row');
+ assert.equal(rowsAll.length, 3);
+ assert.equal(rowsAll[0].children[0].textContent, '#1');
+
+ get('nodesRuleSearch').value = 'openai';
+ await context.loadNodesRules();
+ assert.ok(seenRoutes.some(r => r.includes('q=openai')));
+ assert.match(get('nodesRulesSummary').textContent, /匹配 1 \/ 3 条规则/);
+ const rowsFiltered = get('nodesRulesList').querySelectorAll('.nodes-rule-row');
+ assert.equal(rowsFiltered.length, 1);
+ assert.equal(rowsFiltered[0].children[0].textContent, '#2');
+});
+
+test('nodesView proxies hides Selector badge and preserves all-collapsed state across refresh', async () => {
+ const {context,get} = fixture({
+  request: async route => {
+   if (route === '/api/nodes/proxies') {
+    return {
+     ok: true,
+     json: async () => ({
+      mode: 'tun',
+      groups: [
+       { name: '统一代理', type: 'Selector', now: '香港 01', canSelect: true, all: [{ name: '香港 01', type: 'Shadowsocks', delay: 50 }] },
+       { name: '自动选择', type: 'URLTest', now: '香港 01', canSelect: false, all: [{ name: '香港 01', type: 'Shadowsocks', delay: 50 }] }
+      ]
+     })
+    };
+   }
+   return undefined;
+  }
+ });
+ context.applyState({ running: true, busy: false, connectionMode: 'tun', tunEnabled: true });
+ context.showView('nodesView');
+ await context.loadNodesProxies();
+ const groups = get('nodesGroupList').querySelectorAll('details.nodes-group');
+ assert.equal(groups.length, 2);
+ // Selector group should not render a redundant "手动选择" pill; URLTest keeps its type pill.
+ const selectorPills = groups[0].querySelectorAll('.nodes-pill').map(el => el.textContent);
+ assert.deepEqual(selectorPills, ['香港 01']);
+ const autoPills = groups[1].querySelectorAll('.nodes-pill').map(el => el.textContent);
+ assert.deepEqual(autoPills, ['香港 01', 'URLTest']);
+
+ // Collapse every group, then refresh: all groups must stay collapsed.
+ for (const details of groups) {
+  details.open = false;
+  details.ontoggle();
+ }
+ await context.loadNodesProxies();
+ const afterRefresh = get('nodesGroupList').querySelectorAll('details.nodes-group');
+ assert.equal(afterRefresh.length, 2);
+ assert.equal(afterRefresh[0].open, false);
+ assert.equal(afterRefresh[1].open, false);
+});

@@ -219,6 +219,15 @@ test('renders effective profile and valid mixed port, never panel URL or raw dia
   f.emit({ tunEnabled: true });
   assert.equal(f.state(), 'connected');
   assert.equal(f.el('openPanel').disabled, false);
+  f.emit({ running: false, tunEnabled: false, canConnect: false, canDisconnect: false, connectionError: sensitive, lastError: sensitive, tunCleanupPending: true, tunCleanupBlocked: false });
+  assert.equal(f.state(), 'busy');
+  assert.equal(f.el('pillText').textContent, 'TUN 回收中…');
+  assert.match(f.el('stateHint').textContent, /后台确认虚拟网卡回收/);
+  staysPrivate(f);
+  f.emit({ tunCleanupPending: false, tunCleanupBlocked: true });
+  assert.equal(f.state(), 'attention');
+  assert.equal(f.el('pillText').textContent, 'TUN 清理待确认');
+  staysPrivate(f);
 });
 
 test('late bootstrap responses or errors cannot overwrite observed SSE', async () => {

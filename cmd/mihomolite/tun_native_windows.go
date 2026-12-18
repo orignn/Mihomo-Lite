@@ -258,7 +258,8 @@ func startNativeTun(ctx context.Context, _ string, adapter string, config []byte
 		close(sessionDone)
 	}()
 	keepPipe = true
-	return &tunProcess{pid: int(pid), panelPort: panelPort, panelSecret: panelSecret, identity: tunSessionIdentity{adapter: adapter, luid: luid}, done: sessionDone, stop: func() {
+	guid, _ := findTunAdapterExactGUID(tunSessionIdentity{adapter: adapter, luid: luid})
+	return &tunProcess{pid: int(pid), panelPort: panelPort, panelSecret: panelSecret, identity: tunSessionIdentity{adapter: adapter, luid: luid, guid: guid}, done: sessionDone, stop: func() {
 		select {
 		case stop <- struct{}{}:
 		default:

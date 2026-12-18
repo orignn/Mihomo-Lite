@@ -36,6 +36,30 @@ func trustedSID(s *windows.SID) bool {
 	return false
 }
 func trustedACL(h windows.Handle, root bool) bool {
+	return trustedACLWithExtra(h, root, nil)
+}
+
+func elevatedAdminUserSID() *windows.SID {
+	token := windows.GetCurrentProcessToken()
+	if !token.IsElevated() {
+		return nil
+	}
+	user, err := token.GetTokenUser()
+	if err != nil || user == nil {
+		return nil
+	}
+	return user.User.Sid
+}
+
+// trustedBackupACL keeps the strict trusted Owner requirement (SYSTEM /
+// Administrators / TrustedInstaller) while also tolerating an explicit ACE for
+// the currently elevated administrator account (for example, added when File
+// Explorer prompts "Continue" on a private backup folder).
+func trustedBackupACL(h windows.Handle) bool {
+	return trustedACLWithExtra(h, false, elevatedAdminUserSID())
+}
+
+func trustedACLWithExtra(h windows.Handle, root bool, extraAdmin *windows.SID) bool {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false
@@ -62,8 +86,11 @@ func trustedACL(h windows.Handle, root bool) bool {
 		}
 		switch ace.Header.AceType {
 		case 0:
-			if uint32(ace.Mask)&mask != 0 && !trustedSID((*windows.SID)(unsafe.Pointer(&ace.SidStart))) {
-				return false
+			if uint32(ace.Mask)&mask != 0 {
+				sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+				if !trustedSID(sid) && (extraAdmin == nil || !sid.Equals(extraAdmin)) {
+					return false
+				}
 			}
 		case 1:
 		default:
