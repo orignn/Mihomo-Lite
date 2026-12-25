@@ -1,8 +1,8 @@
 # 开发指南
 
-Mihomo Lite 是 Windows x64 本机代理启动器。本文对应 **v0.6.58**（OPT-012：TUN 安装／修复；本地使用手工管理员部署，自动首装实机验收未完成）。本地正式入口与完整包的身份以完成校验后的 [根清单](<../CURRENT.json>) 与 [发布清单](<../release/current.json>) 为准。维护页仅保留备份还原与日志。本地构建、采用与 GitHub Release 是不同阶段，正式身份分别以本地清单及远端发布资产为准。本指南用于干净源码克隆、离线受控构建与开发验证；已有正式工作区的采用、打包流程见 [发布指南](<RELEASE.md>)。
+Mihomo Lite 是 Windows x64 本机代理启动器。本文对应 **v0.6.72**（已本地受控构建、采用并打包；主导航含「连接与配置 → 节点与连接 → 自定义规则 → 配置设置 → 运行设置 → 备份与日志」，「备份与日志」仅保留备份还原与日志）。本地正式入口与完整包的身份以完成校验后的 `CURRENT.json` 与 `release/current.json` 为准（本地清单不随源码仓库提交）。本地构建、采用与 GitHub Release 是不同阶段，正式身份分别以本地清单及远端发布资产为准。本指南用于干净源码克隆、离线受控构建与开发验证；已有正式工作区的采用、打包流程见 [发布指南](<RELEASE.md>)。
 
-[项目首页](<../README.md>) · [GitHub 仓库](https://github.com/orignn/Mihomo-Lite) · [精简更新记录](<CHANGELOG.md>)
+[项目首页](<../README.md>) · [GitHub 仓库](https://github.com/orignn/Mihomo-Lite) · [精简更新记录](<CHANGELOG.md>) · [第三方许可说明](<THIRD-PARTY.md>)
 
 ## 1. 环境与源码范围
 
@@ -80,9 +80,12 @@ go mod download
 | 应用启动与本机 HTTP 管理 | [main.go](<../cmd/mihomolite/main.go>) |
 | 版本常量与设置类型 | [types.go](<../cmd/mihomolite/types.go>) |
 | 本机管理页面 | [single-file.html](<../cmd/mihomolite/single-file.html>)；[index.go](<../cmd/mihomolite/index.go#L5-L6>) 负责嵌入 |
-| 独立个性化设置 | [overrides.go](<../cmd/mihomolite/overrides.go>) |
+| 云母托盘卡片与原生托盘菜单 | [tray_windows.go](<../cmd/mihomolite/tray_windows.go>)、[tray.html](<../cmd/mihomolite/tray.html>)、[tray.js](<../cmd/mihomolite/tray.js>) |
+| 节点与连接 API、实时日志与规则列表 | [nodes_api.go](<../cmd/mihomolite/nodes_api.go>)、[core_live_logs.go](<../cmd/mihomolite/core_live_logs.go>)、[log_format.go](<../cmd/mihomolite/log_format.go>) |
+| 配置、规则、覆盖与完整备份 | [profiles.go](<../cmd/mihomolite/profiles.go>)、[rules.go](<../cmd/mihomolite/rules.go>)、[overrides.go](<../cmd/mihomolite/overrides.go>)、[backup.go](<../cmd/mihomolite/backup.go>) |
 | 分享链接解析 | [sharelink.go](<../cmd/mihomolite/sharelink.go>) |
-| 内核、面板组件维护 | [component_updates.go](<../cmd/mihomolite/component_updates.go>) |
+| TUN 会话、组件安装与受限网关 | [tun.go](<../cmd/mihomolite/tun.go>)、[tun_setup_windows.go](<../cmd/mihomolite/tun_setup_windows.go>)、[tun_panel_gateway_windows.go](<../cmd/mihomolite/tun_panel_gateway_windows.go>) |
+| 内核、面板组件维护（后端保留） | [component_updates.go](<../cmd/mihomolite/component_updates.go>) |
 | 受控构建与本地发布编排 | [build.ps1](<../build.ps1>)、[build-release.ps1](<../tools/build-release.ps1>) |
 | 白名单打包与只读约束检查 | [package.ps1](<../tools/package.ps1>)、[check-workspace.ps1](<../tools/check-workspace.ps1>) |
 
@@ -108,10 +111,9 @@ docs/                公开说明
 - 仅使用合成配置或明确可公开的样例。订阅地址、凭据、备份、日志和最终 YAML 预览均可能敏感，不得写入仓库、截图或 Issue。
 - 不强杀、覆盖或移动运行中的启动器/内核；不修改用户数据、运行组件、日志和本机设置。
 - 保持 Lite 的本机监听与权限边界：系统代理模式仍关闭 TUN，所有模式均不支持 LAN 共享或额外入站监听；不把异常会话恢复宣传为全局断网保护。手动 IPv4 TUN 是可选试用功能，不随构建、采用或打包安装受保护组件，也不自动启动；无常驻服务，不写 Windows 系统代理。
-- v0.6.39 沿用原等待时间：内核退出后最多 8 秒确认专用适配器和路由，均消失时提前结束；启动器等待辅助程序退出结果最多 16 秒。仅用户主动断开本进程内曾就绪且身份已验证的会话、辅助程序确认内核已退出且仅报告网卡残留时，普通权限启动器才追加最多 30 秒的后台只读观察，每 500 毫秒查询一次本次网卡和路由。两次连续查询都确认两项无残留才解除锁止；残留或查询失败中断这段连续确认。未达到条件就保持锁止；启动器退出、取消、到期或手动复查确认成功均结束观察。观察不修改网络、不需要提权、不依赖常驻服务，也不会自动连接。
-- 「重新检查清理」只对当前进程内曾就绪、内核退出及其余清理已确认、仅剩网卡或路由问题的会话提供。每次点击用保留的精确别名和 LUID 做一次只读复查；仅当网卡、路由均确认无残留才解除锁止。查询失败或存在残留时保留锁止。复查不写网卡、路由或 Windows 系统代理，不更改 Clash Verge 服务，也不触发 UAC 或自动重连；不能替代内核、辅助程序或临时目录未知时的排查，进程重启后也不保留会话身份。
-- 当次复查有网卡匹配时，记录诊断中的 Windows 可读名称与匹配依据（精确会话名称、LUID 或两者）。首次停止报告网卡残留后，只在随后追加的只读查询还能找到匹配项时显示该次观察；查不到或查询失败时，这次诊断本身不撤销原锁止。名称和匹配依据不代表驱动或应用归属；自定义别名也可能敏感，分享前须脱敏。
-- 真实 Windows UAC、驱动、路由、流量与清理的进一步验证需另行授权；最低使用约束见 [项目首页](<../README.md#常见问题>)，隔离验证细节见 [源码工作区试用指南（不随包分发）](https://github.com/orignn/Mihomo-Lite/blob/main/docs/OPT-012-TUN-TRIAL.md)。一次用户实测确认了网卡创建、停止后删除与退出无报错；不把这一正常场景、旧候选的历史观察或离线回归当成完整实机验收。
+- **TUN 断开清理与复查机制（现行 v0.6.68–v0.6.72）**：停核前先经内部受控回环通道调用 `DELETE /connections`（限时 800 ms）再调用 `PATCH /configs {"tun":{"enable":false}}`（限时 4 秒）触发 Wintun 主动卸载。内核退出后最多 10 秒确认专用网卡与路由（前 1.5 秒 `50 ms`、之后 `150 ms` 渐进轮询；启动器等待辅助程序总预算 24 秒）。若超过 1.5 秒仍检测到本次会话网卡（4.5 秒最多再试 1 次），提权辅助程序会在七重身份核验通过后尝试 SetupAPI `DIF_REMOVE` 移除本次自有 Wintun 设备，随后仍以独立双探针归零为准；探测已过滤 NDIS 已移除墓碑项（`IfOperStatusNotPresent = 6`）并结合会话 `InterfaceGuid` 避免 `NetLuid` 复用误判。
+- 若主动断开的已验证会话在内核确认退出后仍报告网卡或路由残留，普通权限启动器会启动最多 90 秒的后台只读观察（每 500 ms 查一次本次网卡和路由，连续两次均确认无残留才解除锁止；不提权、不修改网络、不自动连接）。管理页「连接诊断 → 重新检查清理」仍按精确会话身份执行一次只读复查，失败或仍有残留时保持锁止；当次命中时显示 Windows 可读名称与匹配依据（不代表驱动或应用归属，分享前须脱敏）。进程重启后不保留旧会话身份。
+- 真实 Windows UAC、驱动、路由、流量与清理的进一步验证需另行授权；最低使用约束见 [项目首页](<../README.md#常见问题>)。隔离验证与本地签名试用手册仅在源码工作区本地维护（`docs/OPT-012-TUN-TRIAL.md`、`docs/OPT-012-TUN-SETUP.md`，不随源码仓库或发布包分发）。不把正常路径实测、历史观察或离线回归当成完整实机验收。
 - 当前版本由 [types.go](<../cmd/mihomolite/types.go>) 定义。应用功能变化才按项目约定同步版本和资源；纯文档维护不提升版本。
 
 可选的私有订阅专项见 [unified_proxy_core_test.go](<../cmd/mihomolite/unified_proxy_core_test.go>)：仅显式设置 `MIHOMOLITE_UNIFIED_PRIVATE_ROOT` 时读取隔离根目录中的 `inputs/fixture-01.private.yaml` 至 `inputs/fixture-04.private.yaml`。该根目录必须位于 `.cache/tests/unified-proxy/` 下的独立批次；未设置时跳过，默认受控构建还会清理继承的专项开关。所需内核和校验资源也必须单独准备，真实配置及私有缓存不随源码发布。本轮不执行该 opt-in 专项。

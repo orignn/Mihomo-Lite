@@ -173,7 +173,7 @@ func (a *Application) cancelConnectionPolicy() {
 func (a *Application) connectionPolicyChangedLocked() {
 	p := a.configuredConnectionPolicyLocked()
 	r := &a.connectionPolicy
-	if (r.reason == "startup" && !p.StartupConnect) || (r.reason == "crash" && !p.CrashReconnect) {
+	if (r.waiting || r.attempting) && ((r.reason == "startup" && !p.StartupConnect) || (r.reason == "crash" && !p.CrashReconnect)) {
 		a.cancelConnectionPolicyLocked()
 		return
 	}

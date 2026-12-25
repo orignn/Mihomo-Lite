@@ -36,9 +36,10 @@ var nodesHTTPClient = &http.Client{
 }
 
 type nodesUpstream struct {
-	port   int
-	secret string
-	mode   string
+	port                int
+	secret              string
+	mode                string
+	directTunSelections *tunSelectionState
 }
 
 func (a *Application) activeNodesUpstream() (nodesUpstream, error) {
@@ -49,13 +50,15 @@ func (a *Application) activeNodesUpstream() (nodesUpstream, error) {
 	}
 	if a.core.tun != nil {
 		port, secret := a.runtime.APIPort, a.runtime.Secret
+		var directSelections *tunSelectionState
 		if port == 0 || secret == "" {
 			port, secret = a.core.tun.panelPort, a.core.tun.panelSecret
+			directSelections = a.core.tun.selections
 		}
 		if port == 0 || secret == "" {
 			return nodesUpstream{}, errors.New("TUN 节点控制通道尚未就绪")
 		}
-		return nodesUpstream{port: port, secret: secret, mode: connectionModeTun}, nil
+		return nodesUpstream{port: port, secret: secret, mode: connectionModeTun, directTunSelections: directSelections}, nil
 	}
 	if a.runtime.BackendPort == 0 || a.runtime.Secret == "" {
 		return nodesUpstream{}, errors.New("内核控制接口尚未就绪")
@@ -262,6 +265,10 @@ func (a *Application) handleNodesSelect(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "无法切换节点，请确认内核正在运行"})
 		return
 	}
+	if status == http.StatusForbidden && upstream.mode == connectionModeTun && strings.Contains(group, "%") {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "TUN 模式暂不支持切换名称含 % 的策略组"})
+		return
+	}
 	if status == http.StatusBadRequest || status == http.StatusNotFound {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "策略组或目标节点不可选，请刷新后重试"})
 		return
@@ -269,6 +276,13 @@ func (a *Application) handleNodesSelect(w http.ResponseWriter, r *http.Request) 
 	if status < 200 || status >= 300 {
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: fmt.Sprintf("切换节点失败（HTTP %d）", status)})
 		return
+	}
+	if s := upstream.directTunSelections; s != nil && tunSelectionGroup(group) && tunPanelSelectionName(name) {
+		s.mu.Lock()
+		if !s.closed {
+			_ = s.save(group, name)
+		}
+		s.mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"group": group, "name": name})
 }
@@ -310,6 +324,14 @@ func (a *Application) handleNodesDelay(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == http.StatusTooManyRequests {
 		writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "测速忙碌，请稍后重试"})
+		return
+	}
+	if status == http.StatusForbidden && upstream.mode == connectionModeTun && strings.Contains(name, "%") {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "TUN 模式暂不支持测速名称含 % 的节点或策略组"})
+		return
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusBadGateway || status == http.StatusInternalServerError {
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: fmt.Sprintf("测速失败（内核返回 HTTP %d）", status)})
 		return
 	}
 	if kind == "proxy" {

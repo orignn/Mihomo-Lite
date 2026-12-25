@@ -149,6 +149,9 @@ func (a *Application) prepareSubscriptionCandidate(ctx context.Context, profile 
 		return candidate, err
 	}
 	traffic, trafficScanned := download.Traffic, true
+	if !download.NotModified && traffic == nil {
+		traffic = parseSubscriptionInfo(download.UserinfoHeader, data)
+	}
 	if download.NotModified {
 		current, err := os.ReadFile(a.profileContentPath(profile.ID))
 		if err != nil || !bytes.Equal(current, before) {
@@ -370,7 +373,9 @@ func (a *Application) setSubscriptionAutoUpdate(id string, hours *int, now time.
 }
 
 func (a *Application) dueSubscriptions(now time.Time) []string {
+	a.backupFiles.RLock()
 	store, err := a.loadProfileStore()
+	a.backupFiles.RUnlock()
 	if err != nil {
 		return nil
 	}

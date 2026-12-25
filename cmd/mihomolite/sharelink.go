@@ -196,11 +196,48 @@ func mergeShareLinkWithTemplate(base, template []byte) ([]byte, error) {
 				groupNames[name.Value] = true
 			}
 		}
+		// Disambiguate imported node names that collide with template proxy-groups.
+		usedNames := make(map[string]bool, len(groupNames)+len(nodeNames))
+		for g := range groupNames {
+			usedNames[g] = true
+		}
+		for n := range nodeNames {
+			usedNames[n] = true
+		}
+		renamed := false
+		for _, proxyNode := range baseProxies.Content {
+			nameField := mappingValue(proxyNode, "name")
+			if nameField == nil || !groupNames[nameField.Value] {
+				continue
+			}
+			oldName := nameField.Value
+			candidate := oldName + " (节点)"
+			for suffix := 2; usedNames[candidate]; suffix++ {
+				candidate = fmt.Sprintf("%s (节点 %d)", oldName, suffix)
+			}
+			nameField.Value = candidate
+			usedNames[candidate] = true
+			delete(nodeNames, oldName)
+			nodeNames[candidate] = true
+			renamed = true
+		}
+		if renamed {
+			sortedNodes = sortedNodes[:0]
+			for _, proxyNode := range baseProxies.Content {
+				if nameField := mappingValue(proxyNode, "name"); nameField != nil {
+					sortedNodes = append(sortedNodes, nameField.Value)
+				}
+			}
+		}
 		specials := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "PASS": true, "COMPATIBLE": true, "GLOBAL": true}
 		for _, group := range groups.Content {
 			proxiesSeq := mappingValue(group, "proxies")
 			if proxiesSeq == nil {
 				continue
+			}
+			groupType := ""
+			if typeField := mappingValue(group, "type"); typeField != nil {
+				groupType = strings.ToLower(strings.TrimSpace(typeField.Value))
 			}
 			keep := make([]*yaml.Node, 0, len(proxiesSeq.Content))
 			for _, item := range proxiesSeq.Content {
@@ -213,7 +250,9 @@ func mergeShareLinkWithTemplate(base, template []byte) ([]byte, error) {
 				for _, name := range sortedNodes {
 					keep = append(keep, yamlScalar(name))
 				}
-				keep = append(keep, yamlScalar("DIRECT"))
+				if len(keep) == 0 || groupType == "select" {
+					keep = append(keep, yamlScalar("DIRECT"))
+				}
 			}
 			proxiesSeq.Content = keep
 		}

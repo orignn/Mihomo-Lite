@@ -96,7 +96,7 @@ function Get-FixtureSnapshot([string]$Root) {
 # is served by the test fixture, including errors with a synthetic signed URL.
 function Invoke-WebRequest {
     [CmdletBinding()]
-    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$MaximumRedirection, [int]$TimeoutSec)
+    param([string]$Uri, [hashtable]$Headers, [string]$OutFile, [switch]$UseBasicParsing, [int]$MaximumRedirection, [int]$TimeoutSec)
     $mockRequests.Add($Uri)
     if ($mockMode -eq 'disabled') { throw 'The offline entry point attempted a network request.' }
     if ($Uri -in @(($metadataBase + 'latest'), ($metadataBase + '901'))) {

@@ -269,34 +269,41 @@ function Get-RCCachedComponents {
     param([string]$Root, $Specs, [long]$GeoReleaseId)
     $downloads = Get-RCPath $Root '.cache/downloads'
     $candidates = @(Get-ChildItem -LiteralPath $downloads -Directory -Force | Where-Object { $_.Name -cmatch '\Arelease-components-[A-Za-z0-9-]+\z' } | Sort-Object Name -Descending)
+    $lastError = $null
     foreach ($candidate in $candidates) {
         $relative = '.cache/downloads/' + $candidate.Name
-        $path = Get-RCPath $Root "$relative/components.json" -File
-        if ((Get-Item -LiteralPath $path).Length -gt 8388608) { throw 'Cached component manifest exceeds size limit.' }
-        try { $manifest = ConvertFrom-Json ([IO.File]::ReadAllText($path)) -ErrorAction Stop }
-        catch { throw 'Invalid cached component manifest.' }
-        if (-not (Test-RCPositiveInteger $manifest.schemaVersion) -or $manifest.schemaVersion -ne 1 -or $manifest.verified -isnot [bool] -or $manifest.verified -cne $true -or $manifest.status -cne 'verified-ready' -or
-            -not (Test-RCPositiveInteger $manifest.geoReleaseId) -or @($manifest.components).Count -ne 3) { throw 'Cached components lack verified provenance.' }
-        if ($manifest.geoReleaseId -ne $GeoReleaseId) { continue }
-        if ($manifest.components[0].version -cne $Specs[0].version -or $manifest.components[1].version -cne $Specs[1].version) { continue }
-        for ($i = 0; $i -lt 3; $i++) {
-            $component = $manifest.components[$i]
-            $spec = $Specs[$i]
-            $asset = $component.asset
-            $expectedPath = "$relative/$($spec.assetName)"
-            if ($component.name -cne $spec.name -or $component.repository -cne $spec.repository -or $component.version -cne $spec.version -or
-                $component.releaseTag -cne $spec.version -or -not (Test-RCPositiveInteger $component.releaseId) -or
-                ($spec.name -ceq 'metadb' -and $component.releaseId -ne $GeoReleaseId) -or
-                $component.metadataUrl -cne "https://api.github.com/repos/$($spec.repository)/releases/$($component.releaseId)" -or
-                $component.sourceCommitSHA -isnot [string] -or $component.sourceCommitSHA -cnotmatch '\A[0-9a-f]{40}\z' -or
-                $component.releaseMetadataStableAfterDownload -isnot [bool] -or $component.releaseMetadataStableAfterDownload -cne $true -or $asset.path -cne $expectedPath -or $asset.name -cne $spec.assetName -or
-                -not (Test-RCPositiveInteger $asset.id) -or -not (Test-RCPositiveInteger $asset.size) -or $asset.size -gt $spec.maxSize -or
-                $asset.digest -isnot [string] -or $asset.digest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or
-                $asset.downloadUrl -cne "https://github.com/$($spec.repository)/releases/download/$($spec.version)/$($spec.assetName)") { throw 'Cached component identity, source or asset is invalid.' }
-            Assert-RCAssetFile $Root $asset.path $asset
+        try {
+            $path = Get-RCPath $Root "$relative/components.json" -File
+            if ((Get-Item -LiteralPath $path).Length -gt 8388608) { throw 'Cached component manifest exceeds size limit.' }
+            try { $manifest = ConvertFrom-Json ([IO.File]::ReadAllText($path)) -ErrorAction Stop }
+            catch { throw 'Invalid cached component manifest.' }
+            if (-not (Test-RCPositiveInteger $manifest.schemaVersion) -or $manifest.schemaVersion -ne 1 -or $manifest.verified -isnot [bool] -or $manifest.verified -cne $true -or $manifest.status -cne 'verified-ready' -or
+                -not (Test-RCPositiveInteger $manifest.geoReleaseId) -or @($manifest.components).Count -ne 3) { throw 'Cached components lack verified provenance.' }
+            if ($manifest.geoReleaseId -ne $GeoReleaseId) { continue }
+            if ($manifest.components[0].version -cne $Specs[0].version -or $manifest.components[1].version -cne $Specs[1].version) { continue }
+            for ($i = 0; $i -lt 3; $i++) {
+                $component = $manifest.components[$i]
+                $spec = $Specs[$i]
+                $asset = $component.asset
+                $expectedPath = "$relative/$($spec.assetName)"
+                if ($component.name -cne $spec.name -or $component.repository -cne $spec.repository -or $component.version -cne $spec.version -or
+                    $component.releaseTag -cne $spec.version -or -not (Test-RCPositiveInteger $component.releaseId) -or
+                    ($spec.name -ceq 'metadb' -and $component.releaseId -ne $GeoReleaseId) -or
+                    $component.metadataUrl -cne "https://api.github.com/repos/$($spec.repository)/releases/$($component.releaseId)" -or
+                    $component.sourceCommitSHA -isnot [string] -or $component.sourceCommitSHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+                    $component.releaseMetadataStableAfterDownload -isnot [bool] -or $component.releaseMetadataStableAfterDownload -cne $true -or $asset.path -cne $expectedPath -or $asset.name -cne $spec.assetName -or
+                    -not (Test-RCPositiveInteger $asset.id) -or -not (Test-RCPositiveInteger $asset.size) -or $asset.size -gt $spec.maxSize -or
+                    $asset.digest -isnot [string] -or $asset.digest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or
+                    $asset.downloadUrl -cne "https://github.com/$($spec.repository)/releases/download/$($spec.version)/$($spec.assetName)") { throw 'Cached component identity, source or asset is invalid.' }
+                Assert-RCAssetFile $Root $asset.path $asset
+            }
+            return ,@($manifest.components)
+        } catch {
+            if ($null -eq $lastError) { $lastError = $_.Exception.Message }
+            continue
         }
-        return ,@($manifest.components)
     }
+    if ($null -ne $lastError) { throw $lastError }
     throw 'No matching verified local component cache; use explicit -Refresh in the isolated release workspace.'
 }
 
@@ -306,7 +313,7 @@ function Invoke-PrepareReleaseComponents {
         [string]$CoreVersion = 'v1.19.34', [string]$PanelVersion = 'v3.30.0', [switch]$Refresh, [switch]$PassThru)
     $root = Get-ReleaseGeoWorkspaceRoot $WorkspaceRoot
     foreach ($item in @(Get-ChildItem -LiteralPath $root -Force)) {
-        if ($item.Name -in @('runtime', 'data', 'logs', 'launcher', 'launcher.json', 'CURRENT', 'CURRENT.json', 'MihomoLite', 'MihomoLite.exe')) { throw 'WorkspaceRoot is not a clean isolated release workspace; protected runtime or launcher already exists.' }
+        if ($item.Name -in @('app', 'runtime', 'data', 'logs', 'launcher', 'launcher.json', 'CURRENT', 'CURRENT.json', 'MihomoLite', 'MihomoLite.exe')) { throw 'WorkspaceRoot is not a clean isolated release workspace; protected runtime or launcher already exists.' }
     }
     $geo = $GeoDataRoot.Replace('\', '/').TrimEnd('/')
     if ([IO.Path]::IsPathRooted($GeoDataRoot)) {
@@ -315,7 +322,7 @@ function Invoke-PrepareReleaseComponents {
         if (-not $geoFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'GeoDataRoot is outside the isolated workspace.' }
         $geo = $geoFull.Substring($rootPrefix.Length)
     }
-    $resolved = Resolve-ReleaseGeoData -WorkspaceRoot $root -GeoDataRoot $geo
+    $resolved = Resolve-ReleaseGeoData -WorkspaceRoot $root -GeoDataRoot $geo -RequireProvenance
     $proofPath = Get-RCPath $root "$geo/provenance.json" -File
     $proof = ConvertFrom-Json ([IO.File]::ReadAllText($proofPath))
     if (-not (Test-RCPositiveInteger $proof.schemaVersion) -or $proof.schemaVersion -ne 1 -or $proof.geoDataRoot -cne $geo -or $proof.repository -cne 'MetaCubeX/meta-rules-dat' -or

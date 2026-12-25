@@ -194,7 +194,7 @@ function Get-ReleaseGeoProvenance {
 
 function Resolve-ReleaseGeoData {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$WorkspaceRoot, [string]$GeoDataRoot = '')
+    param([Parameter(Mandatory)][string]$WorkspaceRoot, [string]$GeoDataRoot = '', [switch]$RequireProvenance)
     $workspace = Get-ReleaseGeoWorkspaceRoot $WorkspaceRoot
     if ($GeoDataRoot) {
         $batch = $GeoDataRoot.Replace('\', '/').TrimEnd('/')
@@ -202,6 +202,17 @@ function Resolve-ReleaseGeoData {
             throw 'GeoDataRoot must be a verified release batch inside .cache/downloads; runtime data is not a release source.'
         }
         $records = @(Get-ReleaseGeoBatchRecords $workspace $batch)
+        if ($RequireProvenance) {
+            $proof = Get-ReleaseGeoProvenance $workspace $batch
+            Assert-ReleaseGeoOfficialDigests $records $proof.assets
+            return [pscustomobject]@{
+                root = $batch
+                records = $records
+                source = 'local'
+                releaseId = $proof.releaseId
+                metadataUrl = $proof.metadataUrl
+            }
+        }
         return [pscustomobject]@{ root = $batch; records = $records; source = 'local' }
     }
 

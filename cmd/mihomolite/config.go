@@ -274,14 +274,15 @@ func (a *Application) testConfigIsolatedContext(parent context.Context, content 
 		return err
 	}
 	// prepareConfig points external-ui at data/ui; the isolated working
-	// directory only permits its own subpaths, so redirect it here.
-	lines := strings.Split(string(content), "\n")
-	for i, line := range lines {
-		if strings.HasPrefix(line, "external-ui:") {
-			lines[i] = "external-ui: " + filepath.ToSlash(uiDir)
+	// directory only permits its own subpaths, so redirect it via YAML AST
+	// rather than line matching (which breaks on folded scalars or special chars).
+	var validateDoc yaml.Node
+	if err := yaml.Unmarshal(content, &validateDoc); err == nil && len(validateDoc.Content) == 1 && validateDoc.Content[0].Kind == yaml.MappingNode {
+		setScalar(validateDoc.Content[0], "external-ui", filepath.ToSlash(uiDir))
+		if rewritten, marshalErr := yaml.Marshal(validateDoc.Content[0]); marshalErr == nil {
+			content = rewritten
 		}
 	}
-	content = []byte(strings.Join(lines, "\n"))
 	candidate := filepath.Join(dir, "validate.yaml")
 	if err := atomicWrite(candidate, content, 0o600); err != nil {
 		return err
@@ -317,11 +318,29 @@ var reservedProviderTopDirs = map[string]bool{
 	"tray-webview2":          true,
 	"tun":                    true,
 	"tun-update":             true,
+	"tun-selections":         true,
 	"runtime":                true,
 	"logs":                   true,
 }
 
+func isWindowsReservedBaseName(segment string) bool {
+	base := segment
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 func validateProviderResourcePath(raw string) (string, error) {
+	if strings.HasSuffix(raw, " ") || strings.HasSuffix(raw, ".") {
+		return "", errors.New("provider 本地路径包含非法尾随点或空格")
+	}
 	path := strings.TrimSpace(raw)
 	if path == "" || filepath.IsAbs(path) || strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || strings.ContainsAny(path, ":\x00") {
 		return "", errors.New("provider 本地路径无效：必须使用受限子目录内的相对路径")
@@ -335,6 +354,12 @@ func validateProviderResourcePath(raw string) (string, error) {
 		if part == ".." || part == "~" {
 			return "", errors.New("provider 本地路径不允许越出数据目录")
 		}
+		if part != "." && (strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ")) {
+			return "", errors.New("provider 本地路径包含非法尾随点或空格")
+		}
+		if isWindowsReservedBaseName(part) {
+			return "", errors.New("provider 本地路径包含系统保留设备名")
+		}
 	}
 	normalized := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(path, "\\", "/")))
 	slash := filepath.ToSlash(normalized)
@@ -345,8 +370,13 @@ func validateProviderResourcePath(raw string) (string, error) {
 	if len(parts) < 2 {
 		return "", errors.New("provider 本地路径必须位于独立子目录内（例如 ./providers/ 或 ./ruleset/）")
 	}
-	top := strings.ToLower(parts[0])
-	if reservedProviderTopDirs[top] || strings.HasPrefix(top, ".") {
+	for _, part := range parts {
+		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || isWindowsReservedBaseName(part) {
+			return "", errors.New("provider 本地路径包含非法路径段")
+		}
+	}
+	top := strings.ToLower(strings.TrimRight(parts[0], ". "))
+	if reservedProviderTopDirs[top] || strings.HasPrefix(top, ".") || strings.Contains(top, "~") {
 		return "", errors.New("provider 本地路径不能指向受保护的应用或面板目录")
 	}
 	return normalized, nil

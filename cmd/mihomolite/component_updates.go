@@ -495,10 +495,19 @@ func (m *componentUpdateManager) download(ctx context.Context, c string) (err er
 	if m.isBlocked() {
 		return errComponentRecovery
 	}
+	if err = m.installationPolicy(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	v := m.views[c]
+	prevPrepared, hadPrev := m.prepared[c]
 	delete(m.prepared, c)
 	m.mu.Unlock()
+	if hadPrev && prevPrepared.ID != "" {
+		if prevDir, pErr := m.path(componentDownloadRoot + "/" + prevPrepared.ID); pErr == nil {
+			_ = os.RemoveAll(prevDir)
+		}
+	}
 	if v.Available == nil {
 		return errors.New("请先显式检查官方版本")
 	}
@@ -527,6 +536,11 @@ func (m *componentUpdateManager) download(ctx context.Context, c string) (err er
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil && dir != "" {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	packagePath, err := m.path(relative + "/package.zip")
 	if err != nil {
 		return err
@@ -591,7 +605,10 @@ func (m *componentUpdateManager) installationPolicy() error {
 	}
 	if err = componentReadJSON(p, &current); os.IsNotExist(err) {
 		// A copied release manifest without CURRENT is still a controlled context.
-		release, _ := m.path("release/current.json")
+		release, releaseErr := m.path("release/current.json")
+		if releaseErr != nil {
+			return releaseErr
+		}
 		if _, e := os.Lstat(release); !os.IsNotExist(e) {
 			return errComponentControlled
 		}

@@ -17,7 +17,7 @@ const forcedColors = '(forced-colors: active)';
 const reduceTransparency = '(prefers-reduced-transparency: reduce)';
 const sensitive = 'https://example.invalid/synthetic?token=test-not-a-real-secret';
 const toggles = ['autoStart', 'silentStart'];
-const stateActions = ['openPanel', 'toggleBtn', 'modeSystem', 'modeTun', 'reconnectBtn', ...toggles];
+const stateActions = ['openPanel', 'toggleBtn', 'modeSystem', 'modeTun', 'tunSetupBtn', 'reconnectBtn', ...toggles];
 const actions = [...stateActions, 'openLauncher', 'quitApp', 'confirmQuit', 'cancelQuit'];
 const idle = {
   connectionRetry: { active: false, waiting: false, exhausted: false }, connectionMode: 'system',
@@ -580,4 +580,79 @@ test('preflight has a bounded deadline and does not submit a mutation after tran
   assert.equal(f.state(), 'unavailable');
   assert.equal(f.timers.size, 0);
   assert.deepEqual(f.changes(), []);
+});
+
+test('TUN setup button follows Scheme 1 visibility, runs parameterless POST without 5s UAC abort, and keeps privacy', async () => {
+  const pendingSetup = deferred();
+  const f = fixture({
+    state: { ...idle, connectionMode: 'system', canRepairTun: false },
+    request(req) {
+      if (req.url === '/api/tun/setup' && req.method === 'POST') return pendingSetup.promise;
+    },
+  });
+  await flush();
+  assert.equal(f.el('tunSetupBtn').hidden, true);
+  assert.equal(f.el('tunSetupBtn').disabled, true);
+
+  f.emit({ connectionMode: 'tun', canRepairTun: false, running: false, tunEnabled: false });
+  assert.equal(f.el('tunSetupBtn').hidden, false);
+  assert.equal(f.el('tunSetupBtn').disabled, true);
+
+  f.emit({ canRepairTun: true, tunInstallRequired: true, connectionError: sensitive, lastError: sensitive });
+  assert.equal(f.state(), 'attention');
+  assert.equal(f.el('pillText').textContent, '需安装 TUN 组件');
+  assert.match(f.el('stateHint').textContent, /安装／修复 TUN 组件/);
+  assert.equal(f.el('tunSetupBtn').hidden, false);
+  assert.equal(f.el('tunSetupBtn').disabled, false);
+  assert.equal(f.el('tunSetupBtn').dataset.tone, 'warning');
+  assert.equal(f.el('tunSetupText').textContent, '安装／修复 TUN 组件');
+  staysPrivate(f);
+
+  const run = f.click('tunSetupBtn');
+  await flush();
+  assert.equal(f.changes().length, 1);
+  const req = f.changes()[0];
+  assert.equal(req.url, '/api/tun/setup');
+  assert.equal(req.method, 'POST');
+  assert.equal(req.body, undefined);
+  assert.deepEqual(req.headers, { 'X-Mihomo-Lite': '1' });
+  assert.equal(f.timers.size, 0, 'in-flight UAC setup must not abort at 5s');
+  assert.equal(f.el('tunSetupBtn').disabled, true);
+  assert.equal(f.el('tunSetupBtn').dataset.tone, '');
+  assert.equal(f.el('tunSetupText').textContent, '正在安装／修复 TUN 组件…');
+
+  f.emit({ busy: true, tunSetupRunning: true, canRepairTun: false });
+  assert.equal(f.state(), 'busy');
+  assert.equal(f.el('pillText').textContent, '准备 TUN 组件…');
+  assert.match(f.el('stateHint').textContent, /Windows 权限提示/);
+
+  f.server.state = { ...f.server.state, busy: false, tunSetupRunning: false, tunInstallRequired: false, connectionError: '', lastError: '', canRepairTun: true };
+  pendingSetup.resolve(http(200, { message: 'TUN 组件已就绪 ' + sensitive }));
+  await run;
+  assert.equal(f.state(), 'disconnected');
+  assert.equal(f.el('tunSetupBtn').dataset.tone, '');
+  assert.equal(f.el('actionStatus').textContent, 'TUN 组件已就绪，未启动 TUN。');
+  assert.equal(f.el('tunSetupBtn').disabled, false);
+  staysPrivate(f);
+
+  f.emit({ running: true, tunEnabled: true, canRepairTun: false });
+  assert.equal(f.el('tunSetupBtn').hidden, true);
+});
+
+test('TUN setup button aborts stale preflight and reports safe notice on 409 failure', async () => {
+  const f = fixture({ state: { ...idle, connectionMode: 'tun', canRepairTun: true } });
+  await flush();
+  f.server.state = { ...f.server.state, connectionMode: 'system', canRepairTun: false };
+  await f.click('tunSetupBtn');
+  assert.deepEqual(f.changes(), []);
+  assert.match(f.el('actionStatus').textContent, /状态已变化/);
+
+  f.emit({ connectionMode: 'tun', canRepairTun: true });
+  f.server.onRequest = req => {
+    if (req.url === '/api/tun/setup' && req.method === 'POST') return http(409, { error: sensitive });
+  };
+  await f.click('tunSetupBtn');
+  assert.equal(f.changes().length, 1);
+  assert.match(f.el('actionStatus').textContent, /管理页.*诊断/);
+  staysPrivate(f);
 });

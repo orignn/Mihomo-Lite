@@ -95,14 +95,28 @@ func (a *Application) startTunCore(ctx context.Context) (startErr error) {
 	a.connectionError, a.tunCleanupNote = "", ""
 	a.mu.Unlock()
 	defer func() {
-		if startErr != nil && !errors.Is(startErr, errConnectionCancelled) {
-			a.mu.Lock()
-			a.connectionError = startErr.Error()
-			if errors.Is(startErr, errTunCleanup) {
-				a.tunCleanupUnconfirmed = true
+		if startErr != nil {
+			isCleanup := errors.Is(startErr, errTunCleanup)
+			if !errors.Is(startErr, errConnectionCancelled) || isCleanup {
+				a.mu.Lock()
+				a.connectionError = startErr.Error()
+				if isCleanup {
+					a.tunCleanupUnconfirmed = true
+					if !a.tunCleanupTarget.valid() {
+						var withID tunCleanupIdentityError
+						if errors.As(startErr, &withID) && withID.identity.valid() && canRecheckTunNetwork(startErr) {
+							a.tunCleanupTarget = withID.identity
+							var outcome tunCleanupOutcome
+							a.tunCleanupAttributeStop = errors.As(startErr, &outcome) && outcome.status&tunCleanupAdapterPresent != 0
+							if outcome.status != 0 && outcome.status&^(tunCleanupAdapterPresent|tunCleanupRoutesPresent) == 0 {
+								a.beginDeferredTunCleanupLocked(withID.identity)
+							}
+						}
+					}
+				}
+				a.broadcastLocked()
+				a.mu.Unlock()
 			}
-			a.broadcastLocked()
-			a.mu.Unlock()
 		}
 	}()
 	if ctx.Err() != nil {
@@ -261,6 +275,11 @@ func (a *Application) watchTunCore(session *coreSession) {
 				}
 			}
 		} else {
+			a.tunCleanupUnconfirmed = false
+			a.tunCleanupTarget = tunSessionIdentity{}
+			a.tunCleanupMatch = tunAdapterMatch{}
+			a.tunCleanupAttributeStop = false
+			a.tunCleanupNote = ""
 			flushDNS = a.tunDNSFlushActionLocked()
 		}
 		if result != nil {
@@ -268,6 +287,9 @@ func (a *Application) watchTunCore(session *coreSession) {
 		} else if !session.stopping {
 			a.connectionError = "TUN 会话已结束，请检查网络环境并手动连接"
 			a.lastError = a.connectionError
+		} else {
+			// Helper confirmed clean teardown (including after an earlier stopTunCore wait timeout).
+			a.connectionError, a.lastError = "", ""
 		}
 		a.cancelConnectionPolicyLocked()
 		a.broadcastLocked()
@@ -279,7 +301,7 @@ func (a *Application) watchTunCore(session *coreSession) {
 	if panel != nil {
 		_ = panel.Close()
 	}
-	session.waitLogCollector(500 * time.Millisecond)
+	session.waitLogCollector(2 * time.Second)
 	close(session.done)
 }
 

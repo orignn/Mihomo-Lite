@@ -4,8 +4,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -113,15 +115,56 @@ func prepareTrayWebView2(dataDir string) (entry uintptr, profile string, err err
 }
 
 func stageTrayLoader(path string, content []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if os.IsExist(err) {
-		return nil // Existing cache must still pass the locked verification.
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil // Non-regular/reparse file is rejected by locked verification.
+		}
+		if info.Size() == int64(len(content)) {
+			if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, content) {
+				return nil
+			}
+		}
+		// Self-heal a partial/corrupted regular cache file via atomic replacement.
+	} else if !os.IsNotExist(err) {
+		return err
 	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpPath := path + ".tmp-" + hex.EncodeToString(suffix[:])
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	_, writeErr := f.Write(content)
-	return errors.Join(writeErr, f.Close())
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	src16, err := windows.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	dst16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := windows.MoveFileEx(src16, dst16, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		_ = os.Remove(tmpPath)
+		// Another instance may have won the race and locked the valid loader.
+		if _, statErr := os.Lstat(path); statErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func trayCheckDirectory(path string) error {

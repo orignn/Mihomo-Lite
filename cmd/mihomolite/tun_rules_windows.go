@@ -35,7 +35,7 @@ func prepareTunRuleConfig(content []byte, custom []CustomRule) ([]byte, error) {
 		return nil, errors.New("TUN 自定义规则合并失败，请检查原配置的 rules 是否为列表")
 	}
 	out, err := yaml.Marshal(root)
-	if err != nil || len(out) > tunMaxConfig {
+	if err != nil || len(out) > tunMaxProfileBytes {
 		return nil, errors.New("TUN 配置无效或超过 4 MiB")
 	}
 	return out, nil

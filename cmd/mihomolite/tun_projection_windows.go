@@ -135,9 +135,31 @@ func tunProjectVLESS(m map[string]*yaml.Node, label string) (map[string]any, err
 
 func tunProjectionHost(host string) bool {
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Zone() == "" && ip.IsGlobalUnicast()
+		return tunDNSSafeIP(ip)
 	}
-	return tunIPv4Host(host)
+	return tunDNSSafeRemoteHost(host)
+}
+
+func tunSafeGroupURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	if portText := u.Port(); portText != "" {
+		port, ok := tunPort(portText)
+		if !ok || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		unmapped := ip.Unmap()
+		return tunDNSSafeIP(unmapped) && !unmapped.IsPrivate()
+	}
+	return tunDNSSafeRemoteHost(host)
 }
 
 func tunProjectionString(n *yaml.Node, max int, empty bool) (string, bool) {
@@ -199,8 +221,7 @@ func tunProjectGroup(n *yaml.Node, label string) (map[string]any, error) {
 				}
 			case "url":
 				if text != "" {
-					u, e := url.Parse(text)
-					if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+					if !tunSafeGroupURL(text) {
 						return nil, fmt.Errorf("%s：策略组测速 URL 无效", label)
 					}
 				}

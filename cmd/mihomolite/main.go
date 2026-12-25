@@ -301,7 +301,7 @@ func (a *Application) stateLocked() State {
 	}
 	if a.backupFiles.TryRLock() {
 		a.savedFileState.profiles = a.profileCount()
-		a.savedFileState.rules = a.enabledRuleCount()
+		a.savedFileState.rules = a.enabledRuleCountLocked()
 		a.savedFileState.hasConfig = fileExists(filepath.Join(a.dataDir, "source.yaml"))
 		a.savedFileState.pending = fileExists(a.pendingProfilePath())
 		a.backupFiles.RUnlock()
@@ -319,16 +319,17 @@ func (a *Application) stateLocked() State {
 		ConnectionRetry: a.connectionRetryStateLocked(),
 		ConnectionMode:    mode,
 		TunEnabled:        running && a.core.tun != nil && a.core.ready && !a.core.stopping,
-		TunCleanupPending: mode == connectionModeTun && a.tunCleanupUnconfirmed && a.tunCleanupDeferred.valid(),
-		TunCleanupBlocked: mode == connectionModeTun && a.tunCleanupUnconfirmed && !a.tunCleanupDeferred.valid(),
-		CanRepairTun:      a.canRepairTunLocked(), TunSetupRunning: a.tunSetupRunning,
+		TunCleanupPending:  mode == connectionModeTun && a.tunCleanupUnconfirmed && a.tunCleanupDeferred.valid(),
+		TunCleanupBlocked:  mode == connectionModeTun && a.tunCleanupUnconfirmed && !a.tunCleanupDeferred.valid(),
+		TunInstallRequired: mode == connectionModeTun && !running && a.connectionError == errTunInstall.Error(),
+		CanRepairTun:       a.canRepairTunLocked(), TunSetupRunning: a.tunSetupRunning,
 		Running: running, PID: a.corePID, Busy: a.operation,
 		ProxyEnabled: running && mode == connectionModeSystem && a.proxyOn, ProxyError: proxyError,
 		ConfigName: a.config.ConfigName, HasConfig: a.savedFileState.hasConfig,
 		RunningProfileID: profile.ID, RunningProfileName: profile.Name,
 		CoreReady:  coreReady,
 		PanelReady: panelReady,
-		PanelURL:   a.runtime.PanelURL, HasPanelURL: running && a.core.ready && !a.core.stopping && a.runtime.PanelURL != "",
+		PanelURL:   a.runtime.PanelURL, HasPanelURL: running && a.core.ready && !a.core.stopping && panelReady && a.runtime.PanelURL != "",
 		APIPort: a.runtime.APIPort, MixedPort: a.runtime.MixedPort,
 		LastError: a.lastError, ConnectionError: a.connectionError, Version: AppVersion,
 		CanImport: !running && !a.operation, CanConnect: !running && !a.operation && !a.tunRuleBootstrapCleanupPendingLocked() && !a.tunCleanupUnconfirmed && a.savedFileState.hasConfig && coreReady && (mode == connectionModeTun || panelReady),

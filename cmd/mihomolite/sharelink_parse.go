@@ -461,18 +461,29 @@ func parseSSLink(link string) (shareProxy, error) {
 		credentials := url.UserPassword(raw[:colon], raw[colon+1:idx]).String()
 		link = "ss://" + credentials + "@" + raw[idx+1:] + body[len(authority):]
 	}
-	// Standard Base64 userinfo can contain /, which net/url otherwise treats
-	// as a path delimiter. Normalize credentials before parsing the URL.
-	if at := strings.LastIndex(authority, "@"); at >= 0 && !strings.Contains(authority[:at], ":") {
-		decoded, err := shareBase64(authority[:at])
-		if err != nil {
-			return shareProxy{}, errShareURL
+	// Standard Base64 userinfo (including SS-2022 plaintext PSKs) can contain /,
+	// which net/url otherwise treats as a path delimiter. Normalize credentials
+	// before parsing the URL.
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo := authority[:at]
+		if !strings.Contains(userinfo, ":") {
+			decoded, err := shareBase64(userinfo)
+			if err != nil {
+				return shareProxy{}, errShareURL
+			}
+			parts := strings.SplitN(string(decoded), ":", 2)
+			if len(parts) != 2 {
+				return shareProxy{}, errShareURL
+			}
+			link = "ss://" + url.UserPassword(parts[0], parts[1]).String() + authority[at:] + body[len(authority):]
+		} else if strings.ContainsAny(userinfo, "/+?=") {
+			parts := strings.SplitN(userinfo, ":", 2)
+			user, err1 := url.QueryUnescape(strings.ReplaceAll(parts[0], "+", "%2B"))
+			pass, err2 := url.QueryUnescape(strings.ReplaceAll(parts[1], "+", "%2B"))
+			if err1 == nil && err2 == nil {
+				link = "ss://" + url.UserPassword(user, pass).String() + authority[at:] + body[len(authority):]
+			}
 		}
-		parts := strings.SplitN(string(decoded), ":", 2)
-		if len(parts) != 2 {
-			return shareProxy{}, errShareURL
-		}
-		link = "ss://" + url.UserPassword(parts[0], parts[1]).String() + authority[at:] + body[len(authority):]
 	}
 	p, u, q, err := parseShareURI(link, 0)
 	if err != nil {
@@ -561,8 +572,11 @@ func applySSPlugin(p *shareProxy, text string) error {
 		if path := q.take("path"); path != "" {
 			p.PluginOpts["path"] = path
 		}
-		if q.boolean("mux") {
-			return errShareParams
+		if len(q.values["mux"]) > 0 {
+			if q.boolean("mux") {
+				return errShareParams
+			}
+			p.PluginOpts["mux"] = false
 		}
 	default:
 		return errShareParams
@@ -657,8 +671,19 @@ func parseVMessLink(link string) (shareProxy, error) {
 	if network == "" {
 		network = "tcp"
 	}
+	delete(q.values, "net")
 	header := q.take("type")
-	if header != "" && header != "none" {
+	if network == "grpc" {
+		if header != "" && header != "none" && header != "gun" && header != "multi" {
+			return p, errShareParams
+		}
+		if header == "gun" || header == "multi" {
+			if len(q.values["mode"]) > 0 {
+				return p, errShareParams
+			}
+			q.values["mode"] = []string{header}
+		}
+	} else if header != "" && header != "none" {
 		return p, errShareParams
 	}
 	path, host := q.take("path"), q.take("host")

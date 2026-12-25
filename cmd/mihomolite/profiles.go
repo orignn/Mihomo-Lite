@@ -288,7 +288,9 @@ func (a *Application) Profiles(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
+		a.backupFiles.RLock()
 		response, responseErr := a.profileResponse()
+		a.backupFiles.RUnlock()
 		if responseErr != nil {
 			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: responseErr.Error()})
 			return
@@ -540,9 +542,13 @@ func (a *Application) addSubscriptionWithPolicy(ctx context.Context, name, rawUR
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	traffic := download.Traffic
+	if traffic == nil {
+		traffic = parseSubscriptionInfo(download.UserinfoHeader, data)
+	}
 	id := newProfileID(data)
 	now := time.Now().Format(time.RFC3339)
-	store.Profiles = append(store.Profiles, Profile{ID: id, Name: name, Source: "subscription", URL: address, Traffic: download.Traffic, TrafficScanned: true, UpdatePolicy: policy, DownloadCache: download.cacheForContent(data), CreatedAt: now, UpdatedAt: now, Size: int64(len(data))})
+	store.Profiles = append(store.Profiles, Profile{ID: id, Name: name, Source: "subscription", URL: address, Traffic: traffic, TrafficScanned: true, UpdatePolicy: policy, DownloadCache: download.cacheForContent(data), CreatedAt: now, UpdatedAt: now, Size: int64(len(data))})
 	store.ActiveID = id
 	encoded, err := encodeProfileStore(store)
 	if err != nil {
@@ -616,11 +622,18 @@ func (a *Application) switchProfile(id string) error {
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	running := a.core != nil
+	a.mu.Unlock()
 	changes := []backupFileChange{
 		{Path: "profiles.json", Content: encoded},
 		{Path: "source.yaml", Content: content},
-		{Path: "pending-profile", Content: []byte(id)},
 		{Path: "@launcher.json", Content: settings},
+	}
+	if running {
+		changes = append(changes, backupFileChange{Path: "pending-profile", Content: []byte(id)})
+	} else {
+		changes = append(changes, backupFileChange{Path: "pending-profile", Remove: true})
 	}
 	if err := a.commitProfileFiles(changes); err != nil {
 		return err

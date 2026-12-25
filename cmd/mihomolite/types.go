@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const AppVersion = "0.6.69"
+const AppVersion = "0.6.72"
 
 const defaultConfig = "# 请粘贴完整的 mihomo / Clash YAML 配置，或点击“选择 YAML 文件”。\n# 只需要配置节点和规则；端口、面板地址和密钥由启动器接管。\n# 支持 proxies 或 proxy-providers；也可粘贴 SS、VMess、VLESS、Trojan、Hysteria2、TUIC 的明文或 Base64 分享链接，启动器会先转换并校验。\n\nmode: rule\nlog-level: warning\nproxies: []\nrules:\n  - MATCH,DIRECT\n"
 
@@ -87,9 +87,10 @@ type State struct {
 	ConnectionRetry   ConnectionRetryState `json:"connectionRetry"`
 	ConnectionMode    string               `json:"connectionMode"`
 	TunEnabled        bool                 `json:"tunEnabled"`
-	TunCleanupPending bool                 `json:"tunCleanupPending,omitempty"`
-	TunCleanupBlocked bool                 `json:"tunCleanupBlocked,omitempty"`
-	CanRepairTun      bool                 `json:"canRepairTun"`
+	TunCleanupPending  bool                 `json:"tunCleanupPending,omitempty"`
+	TunCleanupBlocked  bool                 `json:"tunCleanupBlocked,omitempty"`
+	TunInstallRequired bool                 `json:"tunInstallRequired,omitempty"`
+	CanRepairTun       bool                 `json:"canRepairTun"`
 	TunSetupRunning   bool                 `json:"tunSetupRunning"`
 	RuntimeSettings
 	Running            bool   `json:"running"`

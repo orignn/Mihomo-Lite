@@ -172,12 +172,17 @@ func (s *coreSession) stopLogCollector() {
 }
 
 func (s *coreSession) waitLogCollector(timeout time.Duration) {
-	if s == nil || s.logDone == nil {
+	if s == nil {
 		return
 	}
-	select {
-	case <-s.logDone:
-	case <-time.After(timeout):
+	if s.logDone != nil {
+		select {
+		case <-s.logDone:
+		case <-time.After(timeout):
+		}
+	}
+	if s.logFile != nil {
+		_ = s.logFile.Close()
 	}
 }
 
@@ -211,6 +216,7 @@ func (a *Application) startTunLogCollector(session *coreSession, upstream nodesU
 	done := make(chan struct{})
 	session.logCancel = cancel
 	session.logDone = done
+	session.logFile = logFile
 	buf := a.liveLogBuffer()
 	go func() {
 		defer close(done)

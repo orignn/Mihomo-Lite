@@ -36,10 +36,17 @@ func TestTunSetupWorksBeforeImportAndNeverConnects(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		a.connectionError = errTunInstall.Error()
+		a.lastError = errTunInstall.Error()
+		if s = a.State(); !s.TunInstallRequired {
+			t.Fatalf("missing TUN install error must set TunInstallRequired: %+v", s)
+		}
+		if tip := trayStatusTooltip(s); !strings.Contains(tip, "需安装或更新 TUN 组件") {
+			t.Fatalf("unexpected tray tooltip for TunInstallRequired: %q", tip)
+		}
 		tunLifecycleRequest(t, a, http.MethodPost, "/api/tun/setup", "", http.StatusOK)
 		s = a.State()
-		if !s.CanRepairTun || s.Busy || s.TunSetupRunning || s.Running || s.TunEnabled || s.ConnectionError != "" || a.connectionPolicy.wanted {
-			t.Fatalf("setup must settle disconnected and without connection intent: %+v", s)
+		if !s.CanRepairTun || s.Busy || s.TunSetupRunning || s.TunInstallRequired || s.Running || s.TunEnabled || s.ConnectionError != "" || s.LastError != "" || a.connectionPolicy.wanted {
+			t.Fatalf("setup must settle disconnected and clear install error without connection intent: %+v", s)
 		}
 	}
 	if calls != 2 {

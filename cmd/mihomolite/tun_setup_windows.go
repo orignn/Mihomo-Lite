@@ -55,8 +55,13 @@ func (a *Application) handleTunSetup(w http.ResponseWriter, r *http.Request) {
 	err = repair(ctx)
 	a.mu.Lock()
 	a.tunSetupRunning = false
-	if err == nil && a.connectionError == errTunInstall.Error() {
-		a.connectionError = ""
+	if err == nil {
+		if a.connectionError == errTunInstall.Error() {
+			a.connectionError = ""
+		}
+		if a.lastError == errTunInstall.Error() {
+			a.lastError = ""
+		}
 	}
 	if errors.Is(err, errTunSetupCancelled) {
 		a.finishLocked(nil)

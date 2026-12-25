@@ -91,12 +91,16 @@ func trayStatusTooltip(st State) string {
 	switch {
 	case st.ConnectionRetry.Waiting:
 		return title + "等待自动重连"
+	case st.TunSetupRunning:
+		return title + "正在准备 TUN 组件"
 	case st.Busy || st.ConnectionRetry.Active:
 		return title + "连接处理中"
 	case st.TunCleanupPending:
 		return title + "正在回收 TUN 网卡"
 	case st.TunCleanupBlocked:
 		return title + "TUN 清理待确认"
+	case st.TunInstallRequired:
+		return title + "需安装或更新 TUN 组件"
 	case st.ConnectionError != "" || st.ConnectionMode != connectionModeTun && st.ProxyError != "":
 		return title + "连接需要检查"
 	case trayConnected(st) && st.ConnectionMode == connectionModeTun:

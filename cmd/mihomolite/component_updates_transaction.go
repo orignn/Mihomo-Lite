@@ -478,11 +478,28 @@ func (m *componentUpdateManager) recover() (err error) {
 		}
 		tx, e := m.readTransaction(entry.Name())
 		if e != nil {
+			if os.IsNotExist(e) {
+				// A crash between mkdirExclusive(slot) and writeTransaction(tx) leaves
+				// an empty slot directory with no runtime mutation; clean it up safely.
+				slotDir, pathErr := m.path(componentArchiveRoot + "/" + entry.Name())
+				if pathErr == nil {
+					if sub, readErr := os.ReadDir(slotDir); readErr == nil && len(sub) == 0 {
+						if os.Remove(slotDir) == nil {
+							continue
+						}
+					}
+				}
+			}
 			return errComponentRecovery
 		}
 		all = append(all, tx)
 	}
 	sort.Slice(all, func(i, j int) bool {
+		ti, ei := time.Parse(time.RFC3339Nano, all[i].CreatedAt)
+		tj, ej := time.Parse(time.RFC3339Nano, all[j].CreatedAt)
+		if ei == nil && ej == nil && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
 		if all[i].CreatedAt == all[j].CreatedAt {
 			return all[i].ID < all[j].ID
 		}

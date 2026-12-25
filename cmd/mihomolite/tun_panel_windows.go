@@ -34,6 +34,37 @@ if(query.get("hostname")!=="127.0.0.1"||query.get("port")!==current.port||!query
 localStorage.removeItem("setup/active-uuid");
 }catch{}})();</script>`
 
+func indexASCIICaseInsensitive(haystack []byte, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(haystack) {
+		return -1
+	}
+	for i := 0; i <= len(haystack)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			c := needle[j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if b != c {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 func tunPanelUIHandler(root string) (http.Handler, error) {
 	index, err := os.ReadFile(filepath.Join(root, "index.html"))
 	if err != nil {
@@ -41,7 +72,7 @@ func tunPanelUIHandler(root string) (http.Handler, error) {
 	}
 	// Insert before the first script (including inline scripts) while retaining
 	// the document's doctype. Public UI assets on disk are never rewritten.
-	position := bytes.Index(bytes.ToLower(index), []byte("<script"))
+	position := indexASCIICaseInsensitive(index, "<script")
 	if position < 0 {
 		position = len(index)
 	}

@@ -164,8 +164,8 @@ func normalizeOverrideStore(store *overrideStore) (overrideStore, error) {
 		}
 		result.Profiles[id] = text
 	}
-	data, err := json.Marshal(result)
-	if err != nil || len(data) > maxOverrideStoreBytes {
+	encoded, err := json.MarshalIndent(result, "", "  ")
+	if err != nil || len(encoded)+1 > maxOverrideStoreBytes {
 		return result, errors.New("覆写存储超过 8 MiB")
 	}
 	return result, nil
@@ -534,11 +534,16 @@ func (a *Application) offlineValidationInput(content []byte) ([]byte, map[string
 			if path == nil || path.Kind != yaml.ScalarNode {
 				return missing("provider 缺少可校验的本地缓存路径")
 			}
-			data, err := readResource(path.Value)
+			normalizedPath, pathErr := validateProviderResourcePath(path.Value)
+			if pathErr != nil {
+				return missing("provider 本地缓存缺失或路径不安全")
+			}
+			data, err := readResource(normalizedPath)
 			if err != nil {
 				return missing("provider 本地缓存缺失或路径不安全")
 			}
-			resources[filepath.Clean(filepath.FromSlash(path.Value))] = data
+			resources[normalizedPath] = data
+			setScalar(provider, "path", filepath.ToSlash(normalizedPath))
 			setScalar(provider, "type", "file")
 			deleteMapping(provider, "url")
 			deleteMapping(provider, "interval")

@@ -4,7 +4,7 @@
 
 Mihomo Lite 将 [mihomo](https://github.com/MetaCubeX/mihomo) 内核、[Zashboard](https://github.com/Zephyruso/zashboard) 节点面板和本机管理页面整合在一起，提供配置、订阅、节点切换、规则与日常连接管理。普通系统代理模式不需要管理员权限，无需自行搭建面板，无黑色 CMD 窗口。
 
-**Windows x64** · 当前版本 **v0.6.64** · [更新记录](<docs/CHANGELOG.md>) · [开发指南](<docs/DEVELOPMENT.md>) · [发布指南](<docs/RELEASE.md>) · [Releases](https://github.com/orignn/Mihomo-Lite/releases)
+**Windows x64** · 当前源码版本 **v0.6.72** · [更新记录](<docs/CHANGELOG.md>) · [开发指南](<docs/DEVELOPMENT.md>) · [发布指南](<docs/RELEASE.md>) · [Releases](https://github.com/orignn/Mihomo-Lite/releases)
 
 > 本项目不提供代理节点或订阅服务。请使用你自己的合法配置，并遵守当地法律及服务提供方的使用条款。
 
@@ -13,7 +13,7 @@ Mihomo Lite 将 [mihomo](https://github.com/MetaCubeX/mihomo) 内核、[Zashboar
 ## 功能概览
 
 - **连接与托盘**：左键托盘图标打开快捷卡片（WebView2 不可用时自动回退原生菜单），右键打开托盘菜单；支持开机自启、静默启动与 Windows 系统代理自动管理。
-- **节点与连接**：内置节点切换、关键词筛选、单节点／整组测速与实时连接排查，并保留完整 Zashboard 面板入口。
+- **节点与连接**：内置节点切换、关键词筛选、单节点／整组测速、实时连接排查、实时日志与规则列表，并保留完整 Zashboard 面板入口。
 - **配置与订阅**：支持 Clash/mihomo YAML 导入、编辑、多配置切换、手动或定时更新订阅，以及流量／到期摘要与更新对比。
 - **本机分享链接导入**：支持 SS、VMess、VLESS、Trojan、Hysteria2/hy2、TUIC 常见格式，在本机直接转换，不上传至第三方服务。
 - **自定义规则与配置设置**：支持规则编辑、筛选、排序、批量操作与规则模拟，内置固定「统一代理」出口；提供日志、DNS 等表单与折叠式高级 YAML 覆写。
@@ -31,7 +31,7 @@ Mihomo Lite 将 [mihomo](https://github.com/MetaCubeX/mihomo) 内核、[Zashboar
 2. 解压到可写的固定目录，不要在压缩包内直接运行，也不要只取出单个 EXE（完整包已内置内核、面板与公开 Geo 数据）。
 3. 双击 `MihomoLite.exe` 启动，默认自动打开管理页（`http://127.0.0.1:17653/`，端口占用时自动避让）。
 4. 首次使用点击「添加订阅」「导入文件」，或在「配置管理」粘贴 YAML／分享链接；校验通过后点击「连接」。
-5. 连接后可在「节点与连接」页或完整 Zashboard 面板切换节点与查看连接；点击「断开连接」停止内核并恢复原系统代理。
+5. 连接后可在第 2 个页签「节点与连接」（节点切换／连接排查／实时日志／规则列表）或完整 Zashboard 面板切换节点与排查问题；点击「断开连接」停止内核并恢复原系统代理。主导航顺序为「连接与配置 → 节点与连接 → 自定义规则 → 配置设置 → 运行设置 → 备份与日志」。
 
 > **退出程序请使用托盘菜单中的「退出」**，以停止内核并清理代理会话。关闭浏览器标签页或收起托盘卡片不会断开连接。
 
@@ -50,7 +50,7 @@ Mihomo Lite 将 [mihomo](https://github.com/MetaCubeX/mihomo) 内核、[Zashboar
 
 默认使用 HTTP/SOCKS5 与 Windows 系统代理；**TUN 是可选的手动 IPv4 试用模式**，需以普通权限启动并在断开空闲时切换。
 
-- **安装与权限**：在首页点击「安装／修复 TUN 组件」通过 UAC 准备受保护组件（主启动器无需管理员权限、无常驻服务），安装后保持断开，上网需另点「连接 TUN」。当前 GitHub Actions 构建包暂不含配套签名 TUN 组件。
+- **安装与权限**：在首页或托盘快捷卡片切换到 TUN 模式后，点击「安装／修复 TUN 组件」通过 UAC 准备受保护组件（主启动器无需管理员权限、无常驻服务）；若点击「连接 TUN」时缺少或不匹配组件，界面会高亮提示引导安装。安装后保持断开，上网需另点「连接 TUN」。当前 GitHub Actions 构建包暂不含配套签名 TUN 组件。
 - **行为边界**：不修改 Windows 系统代理、不自动重连、不提供全局断网保护，下次启动默认回到系统代理；断开后会在后台确认网卡清理，也可在「连接诊断」手动复查。
 
 ---

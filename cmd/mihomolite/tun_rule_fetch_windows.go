@@ -48,7 +48,7 @@ func fetchTunRuleResourceRoute(ctx context.Context, address string, proxy *url.U
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := normalizeSubscriptionURL(address); err != nil {
+	if err := validateRemoteDownloadURL(address); err != nil {
 		return nil, errors.New("TUN 规则集下载地址无效")
 	}
 	if proxy != nil {
@@ -68,11 +68,13 @@ func fetchTunRuleResourceRoute(ctx context.Context, address string, proxy *url.U
 	transport.MaxResponseHeaderBytes = 64 << 10
 	if proxy != nil {
 		transport.Proxy = http.ProxyURL(proxy)
+	} else {
+		configureSafeRemoteDialer(transport)
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: subscriptionHTTPTransport{transport: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer")
-		if _, err := normalizeSubscriptionURL(req.URL.String()); err != nil || len(via) >= 5 || len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		if err := validateRemoteDownloadURL(req.URL.String()); err != nil || len(via) >= 5 || len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
 			return errors.New("TUN 规则集重定向无效")
 		}
 		return nil

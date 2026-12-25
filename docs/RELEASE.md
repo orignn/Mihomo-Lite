@@ -1,14 +1,14 @@
 # 发布指南
 
-[项目首页](<../README.md>) · [开发指南](<DEVELOPMENT.md>) · [精简更新记录](<CHANGELOG.md>)
+[项目首页](<../README.md>) · [开发指南](<DEVELOPMENT.md>) · [精简更新记录](<CHANGELOG.md>) · [第三方许可说明](<THIRD-PARTY.md>)
 
 项目仓库：[orignn/Mihomo-Lite](https://github.com/orignn/Mihomo-Lite)；完整包发布位置：[Releases](https://github.com/orignn/Mihomo-Lite/releases)。**当前仓库提供源码；完整安装包由 GitHub Actions 在推送版本标签或手动运行时构建，只有成功发布后才会出现在 Releases 中。**
 
-本文对应 **v0.6.58**（OPT-012：TUN 安装／修复；本机手工管理员部署，不包含干净 Windows 自动首装验收）。本地完整包包含绑定本次启动器摘要的签名 TUN 组件和配套公钥；GitHub Actions 当前不提供这组签名材料，因此其 ZIP 不包含 `tun-update/`，也不能自动准备 TUN 组件。安装包内的 TUN 基本约束见 [项目首页常见问题](<../README.md#常见问题>)。版本常量见 [types.go](https://github.com/orignn/Mihomo-Lite/blob/main/cmd/mihomolite/types.go)，本地正式入口及完整包的身份以完成校验后的 [根清单](<../CURRENT.json>) 和 [发布清单](<../release/current.json>) 为准。源码升版、本地采用与 GitHub Release 分别管理。相同语义版本可能对应不同构建，须用 SHA-256 区分；不能仅凭版本号认定两个 EXE 或 ZIP 相同。
+本文对应 **v0.6.72**。本地完整包包含绑定本次启动器摘要的签名 TUN 组件和配套公钥；GitHub Actions 当前不提供这组签名材料，因此其 ZIP 不包含 `tun-update/`，也不能自动准备 TUN 组件。安装包内的 TUN 基本约束见 [项目首页常见问题](<../README.md#常见问题>)。版本常量见 [types.go](https://github.com/orignn/Mihomo-Lite/blob/main/cmd/mihomolite/types.go)，本地正式入口及完整包的身份以完成校验后的 `CURRENT.json` 和 `release/current.json` 为准（本地清单不随源码仓库提交）。源码升版、本地采用与 GitHub Release 分别管理。相同语义版本可能对应不同构建，须用 SHA-256 区分；不能仅凭版本号认定两个 EXE 或 ZIP 相同。
 
-**本地采用与打包不会安装、更新或启用受保护的 TUN 组件。** 普通构建、采用、打包和 CI 不发起 UAC 试用，不改变主机路由。系统代理仍为默认模式；手动 IPv4 TUN 是可选试用功能，最低使用约束见 [项目首页](<../README.md#常见问题>)。如要试用，受保护辅助程序须与实际运行的启动器逐字节一致，只认同一构建的 SHA-256，不沿用不匹配的旧辅助程序，不放宽权限或关闭 UAC。准备要求、停试条件和待验收场景见 [源码工作区试用指南（不随包分发）](https://github.com/orignn/Mihomo-Lite/blob/main/docs/OPT-012-TUN-TRIAL.md)。
+**本地采用与打包不会安装、更新或启用受保护的 TUN 组件。** 普通构建、采用、打包和 CI 不发起 UAC 试用，不改变主机路由。系统代理仍为默认模式；手动 IPv4 TUN 是可选试用功能，最低使用约束见 [项目首页](<../README.md#常见问题>)。如要试用，受保护辅助程序须与实际运行的启动器逐字节一致，只认同一构建的 SHA-256，不沿用不匹配的旧辅助程序，不放宽权限或关闭 UAC。准备要求、停试条件和待验收场景见本地工作区的 `docs/OPT-012-TUN-TRIAL.md`（不随源码仓库或发布包分发）。
 
-本机自用的 v0.6.58/v0.6.59 选择管理员手工准备受保护安装器，使用独立核验的三份成功备份保留安装器和同一启动器摘要的 Ed25519 组件组；本机安装核验不等于自动向导验收。自 v0.6.60 候选起，应用内「安装／修复 TUN 组件」向导不再强制要求 Windows Authenticode 商业代码签名证书，只需通过 Ed25519 发行组校验并由用户确认 Windows UAC 即可准备受保护安装器（仍须在授权的干净 Windows 上验收首装、取消、误删恢复与独立连接）。Ed25519 不验证 Windows 发布者，也不消除 SmartScreen 提示；默认未配置发布公钥的构建仍拒绝自动安装。见 [TUN 准备指南](<OPT-012-TUN-SETUP.md>)。
+自 **v0.6.60** 起，应用内「安装／修复 TUN 组件」向导（首页与托盘卡片均提供入口，v0.6.70 起托盘卡片支持按需显示、v0.6.71 增加缺件提示）不再强制要求 Windows Authenticode 商业代码签名证书，只需通过 Ed25519 发行组校验并由用户确认 Windows UAC 即可准备受保护安装器（仍须在授权的干净 Windows 上验收首装、取消、误删恢复与独立连接）。Ed25519 不验证 Windows 发布者，也不消除 SmartScreen 提示；默认未配置发布公钥的构建仍拒绝自动安装。本地准备细节见工作区私有文档 `docs/OPT-012-TUN-SETUP.md`（不随源码仓库或发布包分发）。
 
 ## 1. 区分源码构建与正式工作区
 
@@ -88,7 +88,7 @@ Geo 数据更新频率较高，GeoLite 还要求新版发布后 30 天内淘汰�
 | Zashboard 静态分发 | [Zephyruso/zashboard Releases](https://github.com/Zephyruso/zashboard/releases) | `data/ui/`，须有 `index.html` |
 | MetaDB | [MetaCubeX/meta-rules-dat Releases](https://github.com/MetaCubeX/meta-rules-dat/releases) 的兼容公开资产 | `data/geoip.metadb` |
 | GeoSite / GeoIP 双 DAT | 同一 [MetaCubeX/meta-rules-dat Release](https://github.com/MetaCubeX/meta-rules-dat/releases) 及同批校验资产 | `.cache/downloads/` 内已核验的公开批次 |
-| 示例与公开说明 | 本仓库已审核内容 | [example.yaml](<../example.yaml>)、[README](<../README.md>) 和本目录三份公开指南/更新记录 |
+| 示例与公开说明 | 本仓库已审核内容 | [example.yaml](<../example.yaml>)、[README](<../README.md>) 和本目录四份公开文档（开发/发布/更新记录/第三方许可） |
 
 现有 [package.ps1](<../tools/package.ps1>) 从指定工作区读取内核、面板和 MetaDB，再将经校验下载批次中的双 DAT 放入包内。这只是输入路径约定，不代表这些路径里的任意旧文件都可公开：**不得从用户运行区、旧包解压目录或私有测试环境取数据库**。面板目录也只能放官方静态分发，不能混入日志、缓存或个人资料。
 
@@ -161,7 +161,7 @@ geoip.dat.sha256sum
 发布前还需单独审核：
 
 - 源码与 ZIP 是不同公开对象。源码提交不包含运行组件、用户数据、缓存、归档或本地构建身份；完整包只上传审核后的白名单资产及其摘要。
-- 包内说明采用 [README](<../README.md>)、[开发指南](<DEVELOPMENT.md>)、[发布指南](<RELEASE.md>)、[精简更新记录](<CHANGELOG.md>)，公开文档相互链接应可用；原本地维护/采用/诊断历史不进入公开包。源码导航链接在 GitHub 仓库中查看，完整包不必附带源码。
+- 包内说明采用 [README](<../README.md>)、[开发指南](<DEVELOPMENT.md>)、[发布指南](<RELEASE.md>)、[精简更新记录](<CHANGELOG.md>)、[第三方许可说明](<THIRD-PARTY.md>)，公开文档相互链接应可用；原本地维护/采用/诊断历史不进入公开包。源码导航链接在 GitHub 仓库中查看，完整包不必附带源码。
 - 不包含真实订阅 URL、完整用户 YAML、配置列表、自定义规则、API 密钥、代理恢复记录、备份、日志、浏览器资料或私有数据库。
 - 发布说明列出启动器/组件版本、资产 SHA-256、实际执行的测试与跳过项。`sourceVerified` 只表示受控构建对应源码，不表示所有真实节点、Windows 系统代理、重启/断电及原生窗口场景已验收，也不证明手动 TUN 的 UAC、驱动或路由已验收。
 - 当前本地已有的历史包不会因文档或流程维护而自动重打；历史身份记录不追溯改写。本地打包与 GitHub 上传是两件事：正式资产由 Actions 工作流在通过全部校验后上传，维护者不手工覆盖已有 Release。

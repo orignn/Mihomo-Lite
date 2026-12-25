@@ -20,6 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 function Get-NoticeProperty($Object, [string]$Name, $Default = $null) {
     if ($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name]) { return $Object.$Name }
@@ -41,7 +42,7 @@ function Get-NoticeRoot([string]$Root) {
     for ($q = $p; $q; $q = [IO.Path]::GetDirectoryName($q)) { $s.Push($q) }
     foreach ($q in $s) { $null = Assert-NoticeItem $q -Directory }
     $sourceRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd([char[]]@('/', [char]92))
-    if ([IO.File]::Exists((Join-Path $p 'CURRENT.json')) -or [IO.File]::Exists((Join-Path $p 'MihomoLite.exe')) -or [IO.File]::Exists((Join-Path $p 'launcher.json')) -or [IO.Directory]::Exists((Join-Path $p 'logs'))) {
+    if ([IO.File]::Exists((Join-Path $p 'CURRENT.json')) -or [IO.File]::Exists((Join-Path $p 'MihomoLite.exe')) -or [IO.File]::Exists((Join-Path $p 'launcher.json')) -or [IO.Directory]::Exists((Join-Path $p 'logs')) -or [IO.Directory]::Exists((Join-Path $p 'app'))) {
         throw 'Use an isolated source-clone release workspace, not the daily workspace.'
     }
     return $p
@@ -349,16 +350,19 @@ function Get-NoticeArchiveFile([string]$Repository, [string]$Commit) {
     Assert-NoticeSource $Repository $Commit
     $key = $Repository + '/' + $Commit
     if ($script:NoticeArchiveFiles.ContainsKey($key)) { return $script:NoticeArchiveFiles[$key] }
-    $relative = '.cache/tmp/notice-archive-' + ($key -replace '[^A-Za-z0-9._-]', '-') + '.tar.gz'
+    $relative = '.cache/downloads/.notice-tmp-' + ($key -replace '[^A-Za-z0-9._-]', '-') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tar.gz'
     $path = Get-NoticePath $relative -Missing
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     $null = Get-NoticePath $relative -Missing
+    $escapedRepo = [regex]::Escape($Repository)
+    $escapedCommit = [regex]::Escape($Commit)
+    $allowedUriPattern = '^https://(?:github\.com/' + $escapedRepo + '/archive/' + $escapedCommit + '\.tar\.gz|codeload\.github\.com/' + $escapedRepo + '/tar\.gz/' + $escapedCommit + ')$'
     # codeload.github.com is GitHub's own archive endpoint and the fixed redirect target;
     # hitting it directly avoids an unreachable github.com front hop. Identity stays pinned.
     $uri = 'https://codeload.github.com/' + $Repository + '/tar.gz/' + $Commit
     $written = $false
     for ($i = 0; $i -lt 5; $i++) {
-        if ($uri -cnotmatch '^https://(?:github.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/archive/[a-f0-9]{40}.tar.gz|codeload.github.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/tar.gz/[a-f0-9]{40})$') { throw 'Evidence archive redirect left fixed public GitHub hosts.' }
+        if ($uri -cnotmatch $allowedUriPattern) { throw 'Evidence archive redirect left fixed public GitHub hosts.' }
         $response = Get-NoticeArchiveResponse $uri
         try {
             if ([int]$response.StatusCode -in @(301,302,303,307,308)) { $uri = [string]$response.Headers['Location']; continue }
@@ -373,6 +377,8 @@ function Get-NoticeArchiveFile([string]$Repository, [string]$Commit) {
                     if ($total -gt 268435456) { throw 'Public evidence archive exceeds 256 MiB safe limit.' }
                     $output.Write($buffer, 0, $n)
                 }
+                if ($total -le 0) { throw 'Public evidence archive is empty.' }
+                if ($response.PSObject.Properties['ContentLength'] -and $response.ContentLength -ge 0 -and $total -ne $response.ContentLength) { throw 'Public evidence archive was truncated before declared Content-Length.' }
             } finally { $output.Dispose(); $input.Dispose() }
             $written = $true
             break
@@ -382,6 +388,22 @@ function Get-NoticeArchiveFile([string]$Repository, [string]$Commit) {
     $script:NoticeArchiveFiles[$key] = $path
     return $path
 }
+function Parse-NoticePaxPath([byte[]]$Data) {
+    $text = [Text.Encoding]::UTF8.GetString($Data)
+    $pos = 0
+    while ($pos -lt $text.Length) {
+        $space = $text.IndexOf(' ', $pos)
+        if ($space -le $pos) { break }
+        $lenText = $text.Substring($pos, $space - $pos)
+        if ($lenText -cnotmatch '^[0-9]+$') { break }
+        $recLen = [int]$lenText
+        if ($recLen -le ($space - $pos + 1) -or ($pos + $recLen) -gt $text.Length) { break }
+        $kv = $text.Substring($space + 1, $recLen - ($space - $pos + 1)).TrimEnd("`n")
+        if ($kv.StartsWith('path=', [StringComparison]::Ordinal)) { return $kv.Substring(5) }
+        $pos += $recLen
+    }
+    return $null
+}
 function Get-NoticeArchiveMemberBytes([string]$ArchivePath, [string]$MemberPath, [long]$Size, [string]$SHA) {
     Assert-NoticeGitPath $MemberPath
     if ($Size -le 0 -or $Size -gt 8388608 -or $SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Public evidence text exceeds size limits or has invalid blob SHA/size.' }
@@ -390,6 +412,7 @@ function Get-NoticeArchiveMemberBytes([string]$ArchivePath, [string]$MemberPath,
         $gzip = New-Object IO.Compression.GZipStream($file, [IO.Compression.CompressionMode]::Decompress)
         try {
             $header = New-Object byte[] 512
+            $paxPath = $null
             while ($true) {
                 $read = 0
                 while ($read -lt 512) {
@@ -410,8 +433,21 @@ function Get-NoticeArchiveMemberBytes([string]$ArchivePath, [string]$MemberPath,
                 $name = Get-NoticeTarString $header 0 100
                 $prefix = Get-NoticeTarString $header 345 155
                 $type = $header[156]
-                $full = if ($prefix) { $prefix + '/' + $name } else { $name }
                 $padded = [long]([math]::Ceiling($entrySize / 512.0) * 512)
+                if ($type -eq 120) {
+                    if ($entrySize -gt 0 -and $entrySize -le 65536) {
+                        $paxBytes = New-Object byte[] ([int]$entrySize)
+                        Read-NoticeStreamExactly $gzip $paxBytes ([int]$entrySize)
+                        Skip-NoticeStreamBytes $gzip ($padded - $entrySize)
+                        $paxPath = Parse-NoticePaxPath $paxBytes
+                    } else {
+                        Skip-NoticeStreamBytes $gzip $padded
+                        $paxPath = $null
+                    }
+                    continue
+                }
+                $full = if ($null -ne $paxPath) { $paxPath } elseif ($prefix) { $prefix + '/' + $name } else { $name }
+                $paxPath = $null
                 if ($full -ceq $MemberPath) {
                     if ($type -ne 0 -and $type -ne 48) { throw 'Public evidence archive member is not a regular file.' }
                     if ($entrySize -ne $Size) { throw 'Public evidence archive member size disagrees with the Git tree.' }
@@ -475,12 +511,15 @@ function Save-NoticeArchive([string]$Repository, [string]$Commit, [string]$Compo
     $relative = $Batch + '/' + $Component + '-source-' + $Commit + '.tar.gz'
     $p = Get-NoticePath $relative -Missing
     if ([IO.File]::Exists($p)) { throw 'Existing source archive must not be overwritten.' }
+    $escapedRepo = [regex]::Escape($Repository)
+    $escapedCommit = [regex]::Escape($Commit)
+    $allowedUriPattern = '^https://(?:github\.com/' + $escapedRepo + '/archive/' + $escapedCommit + '\.tar\.gz|codeload\.github\.com/' + $escapedRepo + '/tar\.gz/' + $escapedCommit + ')$'
     # Only GitHub/codeload redirects, without credentials, can receive this request.
     # The fetch starts at the fixed codeload archive endpoint; the recorded provenance
     # URL stays the canonical github.com archive address for this same commit.
     $uri = 'https://codeload.github.com/' + $Repository + '/tar.gz/' + $Commit
     for ($i = 0; $i -lt 5; $i++) {
-        if ($uri -cnotmatch '^https://(?:github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/archive/[a-f0-9]{40}\.tar\.gz|codeload\.github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/tar.gz/[a-f0-9]{40})$') { throw 'Source archive redirect left fixed public GitHub hosts.' }
+        if ($uri -cnotmatch $allowedUriPattern) { throw 'Source archive redirect left fixed public GitHub hosts.' }
         $response = Get-NoticeArchiveResponse $uri
         try {
             if ([int]$response.StatusCode -in @(301,302,303,307,308)) { $uri = [string]$response.Headers['Location']; continue }
@@ -493,6 +532,8 @@ function Save-NoticeArchive([string]$Repository, [string]$Commit, [string]$Compo
                     $total += $n; if ($total -gt 268435456) { throw 'Source archive exceeds 256 MiB safe limit.' }
                     $output.Write($buffer, 0, $n)
                 }
+                if ($total -le 0) { throw 'Source archive is empty.' }
+                if ($response.PSObject.Properties['ContentLength'] -and $response.ContentLength -ge 0 -and $total -ne $response.ContentLength) { throw 'Source archive was truncated before declared Content-Length.' }
             } finally { $output.Dispose(); $input.Dispose() }
             $record = Get-NoticeRecord $relative
             return [pscustomobject]@{ path = $record.path; sha256 = $record.sha256; size = $record.size; component = $Component; repository = $Repository; commit = $Commit; url = $url }
@@ -509,13 +550,14 @@ function Get-NoticePolicy([string]$Url, [string]$Path) {
         $status = Get-NoticeProperty $response 'StatusCode' 0
         throw ('Unable to obtain required official GeoLite license policy: ' + $Url + ' (HTTP ' + [int]$status + '; 0 means no HTTP response).')
     }
-    if ($r.StatusCode -ne 200 -or $r.Content.Length -eq 0 -or $r.Content.Length -gt 8388608) { throw 'Invalid official license-policy response.' }
-    Write-NoticeText $Path ([string]$r.Content)
+    $policyText = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+    if ($r.StatusCode -ne 200 -or $policyText.Length -eq 0 -or [Text.Encoding]::UTF8.GetByteCount($policyText) -gt 8388608) { throw 'Invalid official license-policy response.' }
+    Write-NoticeText $Path $policyText
     return [pscustomobject]@{ url = $Url; path = $Path; retrievedAt = [datetime]::UtcNow.ToString('o'); format = 'original public policy response' }
 }
 function Assert-NoticeInputPath([string]$Path) {
     if ($Path -cin @('go.mod','go.sum','LICENSE') -or $Path -ceq $ComponentManifest) { return }
-    if ($Path.StartsWith($GoModCache + '/', [StringComparison]::Ordinal) -and ($Path -cmatch '/(?:go\.mod|LICENSE[A-Za-z0-9._-]*|LICENCE[A-Za-z0-9._-]*|NOTICE[A-Za-z0-9._-]*|COPYING[A-Za-z0-9._-]*|COPYRIGHT[A-Za-z0-9._-]*|v[A-Za-z0-9.+-]+\.(?:mod|ziphash))$')) { return }
+    if ($Path.StartsWith($GoModCache + '/', [StringComparison]::Ordinal) -and ($Path -cmatch '/(?:go\.mod|(?i:LICENSE|LICENCE|NOTICE|COPYING|COPYRIGHT)[A-Za-z0-9._-]*|v[A-Za-z0-9.+-]+\.(?:mod|ziphash))$')) { return }
     if ($Path -cmatch '^\.cache/downloads/release-geodata-[A-Za-z0-9._-]+/(?:provenance\.json|geosite\.dat|geoip\.dat|geosite\.dat\.sha256sum|geoip\.dat\.sha256sum)$') { return }
     throw 'Notice input references a non-public or unapproved workspace path.'
 }
@@ -531,6 +573,7 @@ $moduleLocks = @(Get-NoticeModules)
 $modInput = Get-NoticeRecord 'go.mod'; $sumInput = Get-NoticeRecord 'go.sum'
 $goEvidence = @(Get-NoticeModuleEvidence $moduleLocks)
 $requiredInputs = @($componentInput,$modInput,$sumInput)
+if ([IO.File]::Exists((Get-NoticePath 'LICENSE' -Missing))) { $requiredInputs += Get-NoticeRecord 'LICENSE' }
 foreach ($m in $goEvidence) { $requiredInputs += $m.lockInputs; foreach ($f in $m.files) { $requiredInputs += $f.input } }
 $geoRoot = [string](Get-NoticeProperty $componentData 'geoDataRoot' '')
 if ($geoRoot -cnotmatch '^\.cache/downloads/release-geodata-[A-Za-z0-9._-]+$') { throw 'A same-batch public Geo provenance directory is required.' }
@@ -592,6 +635,7 @@ foreach ($r in @('THIRD_PARTY_NOTICES.md','LICENSES')) {
 }
 $batch = '.cache/downloads/release-notices-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [guid]::NewGuid().ToString('N')
 [void][IO.Directory]::CreateDirectory((Get-NoticePath $batch -Directory -Missing))
+try {
 $inputs = $requiredInputs
 foreach ($m in $goEvidence) { foreach ($f in $m.files) { Write-NoticeBytes $f.path ([IO.File]::ReadAllBytes((Get-NoticePath $f.input.path))) } }
 $evidence = @(); $archives = @(); $issues = New-Object 'Collections.Generic.List[string]'; $limitations = New-Object 'Collections.Generic.List[string]'
@@ -647,7 +691,7 @@ $limitations.Add('Official upstream Geo release identifies published assets and 
 $limitations.Add('GPL corresponding-source directions identify the fixed official release source archive and preserved build/Go lock files. Required non-System-Library dependencies and generation inputs remain governed by their own notices; distributor must maintain equivalent source access, not merely link latest branches.')
 $limitations.Add('blackmatrix7 README prohibits republication by public accounts/self-media; preserved verbatim for scope review. This GitHub application package is not a claim that repository GPL automatically licenses every incorporated dataset.')
 $mainLicense = Get-NoticePath 'LICENSE' -Missing
-if ([IO.File]::Exists($mainLicense)) { $inputs += Get-NoticeRecord 'LICENSE'; Write-NoticeBytes 'LICENSES/project/LICENSE.txt' ([IO.File]::ReadAllBytes($mainLicense)) }
+if ([IO.File]::Exists($mainLicense)) { Write-NoticeBytes 'LICENSES/project/LICENSE.txt' ([IO.File]::ReadAllBytes($mainLicense)) }
 else { $limitations.Add('Mihomo Lite has no project LICENSE in this source workspace. This does not select MIT/GPL or grant third parties additional rights in maintainer-owned source.') }
 $ready = $issues.Count -eq 0
 $status = 'redistribution-blocked'; if ($ready) { $status = 'verified-ready' }
@@ -675,3 +719,10 @@ $manifestPath = $batch + '/notices.json'
 Write-NoticeText $manifestPath ($manifest | ConvertTo-Json -Depth 30)
 $manifest.manifestPath = $manifestPath; $manifest.manifest = $manifestPath
 [pscustomobject]$manifest
+} finally {
+    foreach ($tmpPath in @($script:NoticeArchiveFiles.Values)) {
+        if ($tmpPath -and [IO.File]::Exists($tmpPath)) {
+            try { [IO.File]::Delete($tmpPath) } catch {}
+        }
+    }
+}

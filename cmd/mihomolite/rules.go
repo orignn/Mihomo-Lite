@@ -348,13 +348,9 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 		return errors.New("请先断开 TUN，再保存并应用自定义规则")
 	}
 	if running {
-		policies, err := a.fetchPolicies(ctx, runtime)
+		allowed, err := a.fetchAllowedRulePolicies(ctx, runtime)
 		if err != nil {
 			return fmt.Errorf("无法获取当前策略组: %w", err)
-		}
-		allowed := make(map[string]bool)
-		for _, policy := range policies {
-			allowed[policy.Name] = true
 		}
 		for _, rule := range rules {
 			if rule.Enabled && !allowed[rule.Policy] {
@@ -370,7 +366,14 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 	if err := checkBackupPath(a.customRulesPath()); err != nil {
 		return errors.New("自定义规则路径不安全，未保存")
 	}
+	var previousRules []CustomRule
 	if running {
+		a.backupFiles.RLock()
+		prev, prevErr := a.loadCustomRules()
+		a.backupFiles.RUnlock()
+		if prevErr == nil {
+			previousRules = prev
+		}
 		if err := a.applyRules(ctx, runtime, rules); err != nil {
 			return err
 		}
@@ -379,6 +382,9 @@ func (a *Application) saveCustomRules(ctx context.Context, rules []CustomRule) e
 	writeErr := atomicWrite(a.customRulesPath(), content, 0o600)
 	a.backupFiles.Unlock()
 	if writeErr != nil {
+		if running && previousRules != nil {
+			_ = a.applyRules(ctx, runtime, previousRules)
+		}
 		return fmt.Errorf("保存自定义规则失败: %w", writeErr)
 	}
 	a.logger.Info("自定义规则已保存", "count", countEnabledRules(rules))
@@ -447,9 +453,10 @@ func validateCustomRule(rule *CustomRule) error {
 			return errors.New("进程名格式无效，例如 chrome.exe")
 		}
 	case "PROCESS-PATH":
-		if !filepath.IsAbs(rule.Value) || strings.ContainsAny(rule.Value, "\r\n,") {
+		if !filepath.IsAbs(rule.Value) || strings.ContainsAny(rule.Value, "\r\n,\x00") {
 			return errors.New("请填写完整的进程路径，例如 C:\\Program Files\\App\\app.exe")
 		}
+		rule.Value = filepath.Clean(rule.Value)
 	default:
 		return errors.New("暂不支持此匹配类型")
 	}
@@ -529,12 +536,41 @@ func (a *Application) fetchPolicies(ctx context.Context, runtime RuntimeConfig) 
 			continue
 		}
 		switch proxy.Type {
-		case "Selector", "URLTest", "Fallback", "LoadBalance", "Relay", "Direct", "Reject", "Pass":
+		case "Selector", "URLTest", "Fallback", "LoadBalance", "Relay", "Smart", "Direct", "Reject", "RejectDrop", "Pass", "Compatible":
 			policies = append(policies, PolicyInfo{Name: proxy.Name, Type: proxy.Type})
 		}
 	}
 	sort.Slice(policies, func(i, j int) bool { return policies[i].Name < policies[j].Name })
 	return policies, nil
+}
+
+func (a *Application) fetchAllowedRulePolicies(ctx context.Context, runtime RuntimeConfig) (map[string]bool, error) {
+	var response struct {
+		Proxies map[string]struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"proxies"`
+	}
+	if err := a.localAPI(ctx, runtime, http.MethodGet, "/proxies", nil, &response); err != nil {
+		return nil, err
+	}
+	allowed := map[string]bool{
+		"DIRECT":      true,
+		"REJECT":      true,
+		"REJECT-DROP": true,
+		"PASS":        true,
+		"COMPATIBLE":  true,
+	}
+	for key, proxy := range response.Proxies {
+		name := proxy.Name
+		if name == "" {
+			name = key
+		}
+		if name != "" && name != "GLOBAL" {
+			allowed[name] = true
+		}
+	}
+	return allowed, nil
 }
 
 func (a *Application) applyRules(ctx context.Context, runtime RuntimeConfig, rules []CustomRule) error {
@@ -616,12 +652,16 @@ func (a *Application) localAPI(ctx context.Context, runtime RuntimeConfig, metho
 	return nil
 }
 
-func (a *Application) enabledRuleCount() int {
-	a.backupFiles.RLock()
+func (a *Application) enabledRuleCountLocked() int {
 	rules, err := a.loadCustomRules()
-	a.backupFiles.RUnlock()
 	if err != nil {
 		return 0
 	}
 	return countEnabledRules(rules)
+}
+
+func (a *Application) enabledRuleCount() int {
+	a.backupFiles.RLock()
+	defer a.backupFiles.RUnlock()
+	return a.enabledRuleCountLocked()
 }

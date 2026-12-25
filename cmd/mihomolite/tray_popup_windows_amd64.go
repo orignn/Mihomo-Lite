@@ -84,6 +84,12 @@ func (p *trayPopupWindow) initialize() error {
 	if p.hwnd == 0 {
 		return fmt.Errorf("创建托盘卡片窗口: %w", err)
 	}
+	// Scale initial hidden viewport to physical pixels for the window's DPI so
+	// WebView2 measures the 300px card layout accurately on high-DPI displays.
+	initDPI := trayWindowDPI(p.hwnd)
+	user32.NewProc("SetWindowPos").Call(p.hwnd, 0, 0, 0,
+		uintptr(trayPixels(trayCardWidth, initDPI)), uintptr(trayPixels(trayCardHeight, initDPI)),
+		0x0002|0x0004|0x0010) // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
 	p.configureMaterial()
 	p.view, err = newTrayWebView(entry, p.hwnd, profile, p.app.trayCard.pageURL(), p.acrylic,
 		func(result error) {
@@ -150,7 +156,11 @@ func trayCardWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 				// With some taskbar builds the icon's click deactivates the card
 				// before the left-button-up notification reaches our tray HWND.
 				if rect, ok := trayIconRect(p.tray); ok && rect.contains(trayCursor()) {
-					if state, _, _ := user32.NewProc("GetAsyncKeyState").Call(1); int16(state) < 0 {
+					primaryVK := uintptr(1) // VK_LBUTTON
+					if swapped, _, _ := user32.NewProc("GetSystemMetrics").Call(23); swapped != 0 { // SM_SWAPBUTTON
+						primaryVK = 2 // VK_RBUTTON
+					}
+					if state, _, _ := user32.NewProc("GetAsyncKeyState").Call(primaryVK); int16(state) < 0 {
 						p.deactivatedOnIcon = time.Now()
 					}
 				}

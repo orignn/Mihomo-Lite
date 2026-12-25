@@ -44,7 +44,17 @@ function Publish-PipelineTunBundle {
         }
     }
     try {
-        Move-Item -LiteralPath (Get-PipelinePath $stageRelative) -Destination (Get-PipelinePath $layout.bundle) -ErrorAction Stop
+        $moveSrc = Get-PipelinePath $stageRelative
+        $moveDst = Get-PipelinePath $layout.bundle
+        for ($attempt = 1; $attempt -le 10; $attempt++) {
+            try {
+                Move-Item -LiteralPath $moveSrc -Destination $moveDst -ErrorAction Stop
+                break
+            } catch [IO.IOException] {
+                if ($attempt -eq 10 -or (Test-Path -LiteralPath $moveDst) -or -not (Test-Path -LiteralPath $moveSrc)) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
         Assert-ReleaseTunBundle (Get-PipelinePath $layout.bundle) $current.version $launcherHash $coreHash
     } catch {
         if ($archiveRelative) {

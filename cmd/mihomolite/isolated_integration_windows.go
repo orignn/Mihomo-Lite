@@ -11,6 +11,7 @@ import (
 // Never included in a release. Use the real WindowsProxy snapshot/rollback
 // implementation with private HKCU data and no system-wide WinINet changes.
 func init() {
+	allowNonPublicRemoteDownload = true
 	autoRunKey = isolatedRegistryBase() + "\\Run"
 	newApplicationProxy = func() systemProxy { return &WindowsProxy{backend: isolatedProxyBackend{}} }
 	if instanceNamespace != "" {

@@ -28,6 +28,7 @@ type coreSession struct {
 	exitErr          error // Written before done closes.
 	logCancel        context.CancelFunc
 	logDone          chan struct{}
+	logFile          *rotatingLog
 	// Guarded by Application.mu; claim proxy cleanup exactly once per session.
 	proxyStarted bool
 	ready        bool
@@ -90,16 +91,28 @@ func (a *Application) startCoreForIntent(generation uint64) error {
 	cancelled := a.connectionPolicy.generation != generation || !tun && !a.connectionPolicy.wanted || parent.Err() != nil
 	a.mu.Unlock()
 	if cancelled {
+		if errors.Is(err, errTunCleanup) {
+			return err
+		}
 		return a.stopCore()
 	}
 	return err
 }
 
 func (a *Application) startCore() (startErr error) {
+	clearStaleRuntime := func() {
+		a.mu.Lock()
+		if a.core == nil {
+			a.runtime = RuntimeConfig{}
+		}
+		a.mu.Unlock()
+	}
 	if err := a.coreStartContext().Err(); err != nil {
+		clearStaleRuntime()
 		return errConnectionCancelled
 	}
 	if err := a.checkComponentUpdateRecovery(); err != nil {
+		clearStaleRuntime()
 		return errors.Join(errConnectionPolicyPermanent, err)
 	}
 	retryable := false
@@ -294,7 +307,18 @@ func (a *Application) startCore() (startErr error) {
 		if readinessErr == nil {
 			active, err := a.enableCoreProxy(session, runtime.MixedPort)
 			if !active {
-				return errors.New("mihomo 在设置系统代理前已退出，请查看内核日志")
+				if parentCtx.Err() != nil {
+					return errors.Join(errConnectionCancelled, a.stopCore())
+				}
+				select {
+				case <-session.done:
+					if session.exitErr != nil {
+						return session.exitErr
+					}
+					return errors.New("mihomo 在设置系统代理前已退出，请查看内核日志")
+				case <-time.After(2 * time.Second):
+					return errors.Join(errors.New("mihomo 在设置系统代理前已退出，请查看内核日志"), a.stopCore())
+				}
 			}
 			if err != nil {
 				return errors.Join(errConnectionPolicyPermanent, fmt.Errorf("内核已启动，但无法启用系统代理: %w", err))
@@ -468,6 +492,7 @@ func (a *Application) stopCore() error {
 		return nil
 	}
 	if session == nil {
+		a.runtime = RuntimeConfig{}
 		// Retry the complete durable recovery, including PID/journal retirement.
 		// Recover never stops a leftover process or overrides a third-party proxy.
 		var err error

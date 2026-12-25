@@ -15,7 +15,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 )
+
+var releaseVersionPattern = regexp.MustCompile(`^0\.[0-9]{1,4}\.[0-9]{1,4}$`)
 
 func main() {
 	if err := run(); err != nil {
@@ -33,7 +36,10 @@ func run() error {
 	if *version == "" || *root == "" || *privatePath == "" || *public == "" || *output == "" {
 		return fmt.Errorf("all five flags are required")
 	}
-	pub, err := base64.StdEncoding.DecodeString(*public)
+	if !releaseVersionPattern.MatchString(*version) {
+		return fmt.Errorf("invalid semantic version format (expected 0.x.y)")
+	}
+	pub, err := base64.StdEncoding.Strict().DecodeString(*public)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid expected public key")
 	}
@@ -41,7 +47,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("cannot read external signing key")
 	}
-	key, err := base64.StdEncoding.DecodeString(string(keyBytes))
+	defer clear(keyBytes)
+	key, err := base64.StdEncoding.Strict().DecodeString(string(keyBytes))
 	if err != nil || len(key) != ed25519.PrivateKeySize {
 		return fmt.Errorf("invalid external signing key")
 	}
@@ -61,12 +68,17 @@ func run() error {
 		Files    []file `json:"files"`
 	}{Schema: 1, Version: *version, Platform: "windows-amd64"}
 	for _, name := range []string{"MihomoLite.exe", "mihomo.exe", "MihomoLite-TUN-Setup.exe"} {
-		f, e := os.Open(filepath.Join(*root, name))
+		full := filepath.Join(*root, name)
+		linfo, e := os.Lstat(full)
+		if e != nil || !linfo.Mode().IsRegular() || linfo.Size() < 1 || linfo.Size() > 95<<20 {
+			return fmt.Errorf("missing or non-regular fixed release payload %s", name)
+		}
+		f, e := os.Open(full)
 		if e != nil {
 			return fmt.Errorf("missing fixed release payload %s", name)
 		}
 		info, e := f.Stat()
-		if e != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 95<<20 {
+		if e != nil || !info.Mode().IsRegular() || !os.SameFile(linfo, info) || info.Size() < 1 || info.Size() > 95<<20 {
 			f.Close()
 			return fmt.Errorf("invalid payload %s", name)
 		}

@@ -187,7 +187,7 @@ function Save-ReleaseResources {
     if ($Key -cne (Get-ReleaseResourceKey $root)) { throw 'Resource cache key does not match workspace resource inputs.' }
     Assert-RRBatchSeparation $root $cache $GeoDataRoot $ComponentManifest $NoticeManifest
     $inventory = Get-RRInventory $root $GeoDataRoot $ComponentManifest $NoticeManifest
-    $id = 'batch-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '-' + [guid]::NewGuid().ToString('N')
+    $id = 'batch-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
     $stageRelative = "$Key/$id.stage"
     $stage = Get-RRPath $cache $stageRelative -Directory -Missing
     if ($null -ne (Assert-RRItem $stage -Directory -Missing)) { throw 'Cache staging destination exists.' }
@@ -207,8 +207,11 @@ function Restore-ReleaseResources {
     Assert-RRKey $Key
     $root = Get-RRRoot $WorkspaceRoot; $cache = Get-RRRoot $CacheRoot -Missing
     Assert-RRCacheLocation $root $cache
-    foreach ($name in @('data','runtime','logs','launcher.json','CURRENT.json','MihomoLite.exe','LICENSES','THIRD_PARTY_NOTICES.md')) {
+    foreach ($name in @('app','data','runtime','logs','launcher.json','CURRENT.json','MihomoLite.exe','LICENSES','THIRD_PARTY_NOTICES.md')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw 'Restore requires a clean isolated resource destination.' }
+    }
+    if ((Test-Path -LiteralPath (Join-Path $root 'go.mod') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $root 'go.sum') -PathType Leaf)) {
+        if ($Key -cne (Get-ReleaseResourceKey $root)) { throw 'Resource cache key does not match destination workspace inputs.' }
     }
     $keyRoot = Get-RRPath $cache $Key -Directory -Missing
     if ($null -eq (Assert-RRItem $keyRoot -Directory -Missing)) { return $null }

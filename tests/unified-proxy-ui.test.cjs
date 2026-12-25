@@ -189,3 +189,83 @@ test('nodesView proxies hides Selector badge and preserves all-collapsed state a
  assert.equal(afterRefresh[0].open, false);
  assert.equal(afterRefresh[1].open, false);
 });
+
+test('OPT052 non-Selector node card renders interactive delay button and live logs preserve scrollTop', async () => {
+ let delayCalls = [];
+ let logPoll = 0;
+ const {context,get} = fixture({
+  request: async (route, opts) => {
+   if (route === '/api/nodes/proxies') {
+    return {
+     ok: true,
+     json: async () => ({
+      mode: 'system',
+      groups: [
+       { name: '自动选择', type: 'URLTest', now: 'HK-1', canSelect: false, all: [{ name: 'HK-1', type: 'Shadowsocks', delay: 0 }] }
+      ]
+     })
+    };
+   }
+   if (route === '/api/nodes/delay') {
+    delayCalls.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({ kind: 'proxy', name: 'HK-1', delay: 88 }) };
+   }
+   if (route.startsWith('/api/nodes/logs')) {
+    logPoll++;
+    if (logPoll === 1) {
+     return { ok: true, json: async () => ({ mode: 'system', latestSeq: 1, reset: false, entries: [{ seq: 1, time: '10:00:00.000', level: 'INFO', payload: 'hello' }] }) };
+    }
+    if (logPoll === 2) {
+     return { ok: true, json: async () => ({ mode: 'system', latestSeq: 1, reset: false, entries: [] }) };
+    }
+    return { ok: true, json: async () => ({ mode: 'system', latestSeq: 2, reset: false, entries: [{ seq: 2, time: '10:00:01.000', level: 'INFO', payload: 'second' }] }) };
+   }
+   if (route === '/api/rules') return { ok: true, json: async () => ({ rules: [] }) };
+   return undefined;
+  }
+ });
+ context.applyState({ running: true, busy: false, connectionMode: 'system', proxyEnabled: true, hasPanelURL: true, panelURL: 'http://127.0.0.1:19090/ui/' });
+ context.showView('nodesView');
+ await new Promise(r => setImmediate(r));
+ const cards = get('nodesGroupList').querySelectorAll('.node-card');
+ assert.equal(cards.length, 1);
+ assert.equal(cards[0].tag, 'div');
+ assert.equal(cards[0].classList.contains('readonly'), true);
+ assert.equal(cards[0].disabled, false);
+ const delayBtn = cards[0].querySelector('.node-delay');
+ assert.equal(delayBtn.tag, 'button');
+ assert.equal(delayBtn.disabled, false);
+ await delayBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+ assert.deepEqual(delayCalls, [{ kind: 'proxy', name: 'HK-1' }]);
+
+ // Switch to live logs, scroll away from bottom, and verify empty poll skips rebuild while new log preserves scrollTop.
+ get('nodesTabLogs').checked = true;
+ get('nodesTabProxies').checked = false;
+ get('nodesSubToggle').onchange();
+ await new Promise(r => setImmediate(r));
+ const vp = get('nodesLogViewport');
+ vp.scrollHeight = 500;
+ vp.clientHeight = 200;
+ vp.scrollTop = 42;
+ await context.loadNodesLogs(false); // empty poll
+ assert.equal(vp.scrollTop, 42);
+ await context.loadNodesLogs(false); // new entry poll
+ assert.equal(vp.scrollTop, 42);
+ // Clear view, then full refresh must restore entries.
+ get('nodesLogClearBtn').onclick();
+ assert.equal(vp.querySelectorAll('.log-row').length, 0);
+ await context.loadNodesLogs(true);
+ assert.equal(vp.querySelectorAll('.log-row').length, 1);
+});
+
+test('OPT052 tunCleanupPending keeps home context and title in busy state instead of attention', () => {
+ const {context,get} = fixture();
+ context.applyState({
+  running: false, busy: false, connectionMode: 'tun',
+  tunCleanupPending: true, tunCleanupBlocked: false,
+  connectionError: 'waiting cleanup', lastError: 'waiting cleanup', hasConfig: true
+ });
+ assert.equal(get('connectionStateLabel').textContent, '正在处理');
+ assert.equal(get('diagnosePrimary').hidden, true);
+ assert.match(context.document.title, /处理中/);
+});

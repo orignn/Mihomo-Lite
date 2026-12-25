@@ -142,6 +142,7 @@ func (t *tunSelectionTransport) RoundTrip(r *http.Request) (*http.Response, erro
 	}
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
 	fields, decodeErr := decodeStrictObject(body, map[string]bool{"name": true})
 	var name string
 	if len(body) > 4096 || decodeErr != nil || len(fields) != 1 || json.Unmarshal(fields["name"], &name) != nil || !tunPanelSelectionName(name) || !tunSelectionGroup(group) {

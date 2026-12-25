@@ -19,6 +19,10 @@
   --accent: #0b6da6;
   --accentHover: #095987;
   --onAccent: #ffffff;
+  --brand: var(--accent);
+  --card: var(--inset);
+  --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+  --sans: inherit;
   --tint: #e8f4fd;
   --green: #136847;
   --greenbg: #e5f5ed;
@@ -1005,9 +1009,9 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
 .nodes-pill.active { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 40%, var(--line)); background: color-mix(in srgb, var(--brand) 10%, transparent); }
 .nodes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 10px; padding: 4px 16px 16px; }
 .node-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); text-align: left; cursor: pointer; transition: border-color .15s, background .15s; min-width: 0; }
-.node-card:hover:not(:disabled) { border-color: color-mix(in srgb, var(--brand) 55%, var(--line)); }
+.node-card:hover:not(.readonly) { border-color: color-mix(in srgb, var(--brand) 55%, var(--line)); }
 .node-card.selected { border-color: var(--brand); background: color-mix(in srgb, var(--brand) 11%, var(--card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 30%, transparent); }
-.node-card:disabled { cursor: default; opacity: .92; }
+.node-card.readonly { cursor: default; opacity: .92; }
 .node-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; }
 .node-name { font-size: 13px; font-weight: 600; color: var(--text); word-break: break-word; line-height: 1.35; }
 .node-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); width: 100%; }
@@ -1056,7 +1060,7 @@ dialog::backdrop { background: rgba(10, 14, 23, 0.55); backdrop-filter: blur(6px
   <circle cx="16" cy="44" r="4.5" fill="#0f2336" stroke="#5cf2c2" stroke-width="3"/>
   <circle cx="32" cy="36" r="4.5" fill="#0f2336" stroke="#a5f3fc" stroke-width="3"/>
   <circle cx="48" cy="44" r="4.5" fill="#0f2336" stroke="#38bdf8" stroke-width="3"/>
-</svg><div><h1>Mihomo Lite</h1><small>轻量内核启动器</small></div><span class="version" id="version">v0.6.58</span></div><div class="nav-wrap" id="pagePicker"><button type="button" class="nav-toggle" id="pagePickerToggle" aria-expanded="false" aria-controls="mainTabs">页面</button><nav class="tabs" id="mainTabs" aria-label="主导航"><button class="tab active" aria-current="page" data-view="connectionView">连接与配置</button><button class="tab" data-view="nodesView">节点与连接</button><button class="tab" data-view="rulesView">自定义规则 <span id="ruleBadge"></span></button><button class="tab" data-view="overridesView">配置设置</button><button class="tab" data-view="settingsView">运行设置</button><button class="tab" data-view="maintenanceView">备份与日志</button></nav></div><div class="header-tools"><div class="segmented segmented-sm" id="themeToggle" role="radiogroup" aria-label="外观主题" title="外观主题"><label class="seg"><input type="radio" name="themePreference" value="system" checked autocomplete="off"><span>自动</span></label><label class="seg"><input type="radio" name="themePreference" value="light" autocomplete="off"><span>浅色</span></label><label class="seg"><input type="radio" name="themePreference" value="dark" autocomplete="off"><span>深色</span></label></div></div></header>
+</svg><div><h1>Mihomo Lite</h1><small>轻量内核启动器</small></div><span class="version" id="version">v0.6.72</span></div><div class="nav-wrap" id="pagePicker"><button type="button" class="nav-toggle" id="pagePickerToggle" aria-expanded="false" aria-controls="mainTabs">页面</button><nav class="tabs" id="mainTabs" aria-label="主导航"><button class="tab active" aria-current="page" data-view="connectionView">连接与配置</button><button class="tab" data-view="nodesView">节点与连接</button><button class="tab" data-view="rulesView">自定义规则 <span id="ruleBadge"></span></button><button class="tab" data-view="overridesView">配置设置</button><button class="tab" data-view="settingsView">运行设置</button><button class="tab" data-view="maintenanceView">备份与日志</button></nav></div><div class="header-tools"><div class="segmented segmented-sm" id="themeToggle" role="radiogroup" aria-label="外观主题" title="外观主题"><label class="seg"><input type="radio" name="themePreference" value="system" checked autocomplete="off"><span>自动</span></label><label class="seg"><input type="radio" name="themePreference" value="light" autocomplete="off"><span>浅色</span></label><label class="seg"><input type="radio" name="themePreference" value="dark" autocomplete="off"><span>深色</span></label></div></div></header>
 
 <div class="panel-layout"><div class="panel-content"><div class="page-heading"><div class="page-heading-copy"><h2 id="pageTitle">连接与配置</h2><p id="pageSubtitle">查看代理状态，管理连接使用的配置。</p><p class="draft-status" id="serviceStatus" role="status" hidden></p></div></div>
 <div class="view active" id="connectionView"><section class="card connection-card"><div class="connection" id="connection"><div class="connection-copy"><div class="status" id="status"><span class="dot"></span><span id="connectionStateLabel">正在读取</span></div><h2 class="connection-title" id="statusText">正在读取状态…</h2><p class="description" id="description">正在确认连接与配置。</p><dl class="connection-facts" id="connectionFacts" aria-live="polite"><div><dt id="connectionProfileLabel">已选配置</dt><dd id="connectionProfileName">正在读取…</dd></div><div id="nextProfileFact" hidden><dt id="nextProfileLabel">重连后使用</dt><dd id="selectedProfileName"></dd></div></dl></div><div class="row connection-controls"><button class="primary" id="diagnosePrimary" hidden>查看诊断</button><button class="secondary" id="restart" style="display:none">重新连接</button><a class="button secondary accent" id="panel" href="#" target="_blank" rel="noreferrer" hidden>打开节点面板 ↗</a><button class="primary" id="toggle" disabled>准备中</button><div class="empty-start" id="emptyStart" hidden><div class="row"><button class="primary" id="quickAddSubscription">添加订阅</button><button class="secondary accent" id="quickImport">导入文件</button></div><p class="hint">支持订阅地址和本地 YAML，也可将 .yaml / .yml 文件拖到这里。</p></div></div></div>
@@ -1355,12 +1359,12 @@ function renderConnectionControls(s){
  $('reconnectDetail').hidden=tun||!s.running;$('reconnectDetail').disabled=tun||disabled||s.busy;
 }
 function render(s){
- state=s;applySettings(s,true);renderConnectionControls(s);
+ state=s;if(s.running||!isTun(s))tunSetupResult='';applySettings(s,true);renderConnectionControls(s);
  const tun=isTun(s),ready=connectionReady(s),tunPending=tun&&s.tunCleanupPending===true,tunBlocked=tun&&s.tunCleanupBlocked===true,attention=connectionNeedsAttention(s)&&!tunPending;
  $('version').textContent='v'+s.version;$('connection').className='connection '+(ready?'running ':'')+(s.busy||tunPending?'busy':attention?'attention':'');
  if(tun){
-  $('statusText').textContent=s.tunSetupRunning?'正在准备 TUN 组件…':s.busy?'正在处理连接…':tunPending?'正在回收 TUN 虚拟网卡…':tunBlocked?'TUN 清理未确认':s.connectionError?'TUN 连接未成功':ready?'TUN 已连接':s.running?'TUN 未就绪':s.hasConfig?'准备连接 TUN':'添加第一份配置';
-  $('description').textContent=s.tunSetupRunning?'安装／修复完成后仍保持断开。':s.busy?'请稍候，正在准备或结束 TUN 连接。':tunPending?'TUN 内核已退出，正在后台自动确认本次虚拟网卡与路由回收；确认后自动解除锁止，不会自动重连。':tunBlocked?'本次 TUN 虚拟网卡或路由清理尚未确认，暂时禁止重新连接；请查看下方错误或运行连接诊断。':s.connectionError?'未能建立 TUN 连接，请查看下方错误或运行连接诊断。':s.running?(ready?'TUN 已就绪。':'内核已运行，但 TUN 未就绪，请查看连接诊断。'):(s.hasConfig?'点击「连接 TUN」后，按 Windows UAC 提示确认。':'从订阅地址开始，也可以导入本地配置文件。');
+  $('statusText').textContent=s.tunSetupRunning?'正在准备 TUN 组件…':s.busy?'正在处理连接…':tunPending?'正在回收 TUN 虚拟网卡…':tunBlocked?'TUN 清理未确认':s.tunInstallRequired?'需安装 TUN 组件':s.connectionError?'TUN 连接未成功':ready?'TUN 已连接':s.running?'TUN 未就绪':s.hasConfig?'准备连接 TUN':'添加第一份配置';
+  $('description').textContent=s.tunSetupRunning?'安装／修复完成后仍保持断开。':s.busy?'请稍候，正在准备或结束 TUN 连接。':tunPending?'TUN 内核已退出，正在后台自动确认本次虚拟网卡与路由回收；确认后自动解除锁止，不会自动重连。':tunBlocked?'本次 TUN 虚拟网卡或路由清理尚未确认，暂时禁止重新连接；请查看下方错误或运行连接诊断。':s.tunInstallRequired?'未找到匹配的受保护 TUN 组件，请点击下方「安装／修复 TUN 组件」完成准备。':s.connectionError?'未能建立 TUN 连接，请查看下方错误或运行连接诊断。':s.running?(ready?'TUN 已就绪。':'内核已运行，但 TUN 未就绪，请查看连接诊断。'):(s.hasConfig?'点击「连接 TUN」后，按 Windows UAC 提示确认。':'从订阅地址开始，也可以导入本地配置文件。');
  }else{
   $('statusText').textContent=s.busy?'正在处理连接…':s.proxyError?'系统代理待检查':s.running&&s.proxyEnabled?'系统代理已开启':s.connectionError?'连接未成功':s.running?'系统代理未开启':s.hasConfig?'准备连接':'添加第一份配置';
   $('description').textContent=s.busy?'请稍候，正在准备或结束当前连接。':s.proxyError?'系统代理状态异常，请查看连接诊断并确认恢复结果。':s.connectionError?'未能建立连接，请查看下方错误或运行连接诊断。':s.running?(s.proxyEnabled?'支持系统代理的应用将使用当前连接。':'内核已运行，但系统代理未成功开启，请查看连接诊断。'):(s.hasConfig?'配置已就绪，点击连接即可开启系统代理。':'从订阅地址开始，也可以导入本地配置文件。');
@@ -1382,13 +1386,13 @@ function renderHomeContext(s){
  for(const [id,text] of [['connectionProfileLabel',s.running?'生效配置':'已选配置'],['connectionProfileName',s.running?running:selected],['selectedProfileName',next]])if($(id).textContent!==text)$(id).textContent=text;
  $('nextProfileFact').hidden=!pending;
  $('nextProfileLabel').textContent=isTun(s)?'下次手动连接使用':'重连后使用';
- const attention=connectionNeedsAttention(s),ready=connectionReady(s);
- $('connectionStateLabel').textContent=s.busy?'正在处理':attention?'需要处理':ready?'已连接':'未连接';
+ const tunPending=isTun(s)&&s.tunCleanupPending===true,attention=connectionNeedsAttention(s)&&!tunPending,ready=connectionReady(s);
+ $('connectionStateLabel').textContent=s.busy||tunPending?'正在处理':attention?'需要处理':ready?'已连接':'未连接';
  $('connectionFacts').hidden=!s.hasConfig&&!s.running;
- $('description').hidden=!!(s.hasConfig||s.running)&&!attention&&!s.busy;
- $('connectionDetails').hidden=!s.hasConfig&&!s.running&&!attention&&!s.busy&&!connectionRetry(s).active;
+ $('description').hidden=!!(s.hasConfig||s.running)&&!attention&&!s.busy&&!tunPending;
+ $('connectionDetails').hidden=!s.hasConfig&&!s.running&&!attention&&!s.busy&&!tunPending&&!connectionRetry(s).active;
  $('connectionDetailText').textContent=isTun(s)?(s.running?(ready?'内核正在运行，TUN 已就绪。':'内核正在运行，但 TUN 尚未确认就绪。'):'手动连接时会启动 TUN 内核；请按 Windows UAC 提示确认。'):(s.proxyError?'系统代理状态异常，请运行诊断并确认恢复结果。':s.running?(s.proxyEnabled?'内核正在运行，系统代理已开启。':'内核正在运行，系统代理未开启，使用系统代理的应用可能仍在直连。'):'连接时会启动内核，并尝试开启系统代理。');
- $('diagnosePrimary').hidden=!attention||!!s.busy;
+ $('diagnosePrimary').hidden=!attention||!!s.busy||tunPending;
  $('diagnosePrimary').disabled=serviceUnavailable;
  $('emptyStart').hidden=!!s.hasConfig||!!s.running||!!s.busy||!!connectionRetry(s).active||attention;
  syncHomeProfileVisibility();
@@ -1516,7 +1520,7 @@ async function runDiagnosis(options={}){
   field.textContent='等待检查';
   field.dataset.status='';
  }
- if(state.busy)return;
+ if(state.busy){$('diagnose').disabled=false;return}
  try{
   const result=await api('/api/diagnostics',options);
   if(request!==diagnosisRequest)return;
@@ -1798,7 +1802,6 @@ function loadView(view){
  if(view==='rulesView')return loadRules();
  if(view==='overridesView')return openOverrides();
  if(view==='settingsView')return refreshVisibleSettings();
- if(view==='nodesView')return syncNodesViewState(true);
 }
 
 function copyUsingSelection(text){
@@ -2488,7 +2491,8 @@ function applyState(s){
  syncNodesViewState(diagnosisChanged);
 }
 function renderServiceStatus(){
- const prefix=serviceUnavailable?'⚠ 待确认':state.busy?'… 处理中':connectionNeedsAttention(state)?'⚠ 待检查':connectionReady(state)?(isTun()?'● TUN 已连接':'● 已连接'):'○ 未连接';
+ const tunPending=isTun()&&state.tunCleanupPending===true;
+ const prefix=serviceUnavailable?'⚠ 待确认':(state.busy||tunPending)?'… 处理中':connectionNeedsAttention(state)?'⚠ 待检查':connectionReady(state)?(isTun()?'● TUN 已连接':'● 已连接'):'○ 未连接';
  const title=prefix+' · Mihomo Lite';
  if(document.title!==title)document.title=title;
  syncTunCleanupAction();
@@ -2589,10 +2593,29 @@ $('backupFile').onchange=async event=>{
   toast(restored.localRecoveryJournal?'备份已还原；已保留本地事务恢复记录':'备份已还原；当前数据快照已保留','success');
  });
 };
-let serviceProbeTimer=null;
-const events=new EventSource('/api/events');
-events.addEventListener('state',e=>{stateRequest++;try{const s=JSON.parse(e.data);if(!s||typeof s.running!=='boolean')throw new Error('状态响应无效');setServiceUnavailable(false);applyState(s)}catch{setServiceUnavailable(true)}});
-events.onerror=()=>{stateRequest++;setServiceUnavailable(true);if(serviceProbeTimer===null)serviceProbeTimer=setTimeout(()=>{serviceProbeTimer=null;refreshState()},1000)};
+let serviceProbeTimer=null,eventReconnectTimer=null,events=null;
+function scheduleServiceProbe(){
+ if(serviceProbeTimer!==null)return;
+ serviceProbeTimer=setTimeout(async()=>{
+  serviceProbeTimer=null;
+  await refreshState();
+  if(serviceUnavailable)scheduleServiceProbe();
+ },1000);
+}
+function connectEvents(){
+ if(events){try{events.close()}catch{}}
+ const source=new EventSource('/api/events');
+ events=source;
+ source.addEventListener('state',e=>{if(events!==source)return;stateRequest++;try{const s=JSON.parse(e.data);if(!s||typeof s.running!=='boolean')throw new Error('状态响应无效');setServiceUnavailable(false);applyState(s)}catch{setServiceUnavailable(true)}});
+ source.onerror=()=>{
+  if(events!==source)return;
+  stateRequest++;setServiceUnavailable(true);scheduleServiceProbe();
+  if(source.readyState===2&&eventReconnectTimer===null){
+   eventReconnectTimer=setTimeout(()=>{eventReconnectTimer=null;connectEvents()},1500);
+  }
+ };
+}
+connectEvents();
 const logSources={core:{url:'/api/core-logs',radio:'logSourceCore',label:'mihomo 连接日志'},launcher:{url:'/api/logs?format=text',radio:'logSourceLauncher',label:'启动器日志'}};
 const newLogSnapshot=()=>({text:'',file:'',entries:null,highlights:[],ruleKey:'',failed:false,follow:true,top:0,folds:new Set()});
 const logSnapshots={core:newLogSnapshot(),launcher:newLogSnapshot()};
@@ -2904,6 +2927,7 @@ let nodesSubTab='proxies',nodesGroups=[],nodesLoaded=false,nodesOpenGroups=new S
 let connSnapshot=null,connPaused=false,connLoading=false,connRequestSeq=0,nodesRequestSeq=0;
 let nodesLogEntries=[],nodesLogLatestSeq=0,nodesLogClearedSeq=0,nodesLogLevel='all',nodesLogPaused=false,nodesLogLoading=false,nodesLogRequestSeq=0,nodesLogMode='';
 let nodesRulesData=null,nodesRulesLoading=false,nodesRulesRequestSeq=0,nodesRulesSearchTimer=null;
+const nodesTabLoaded=new Set(),nodesSelectSeq=new Map();
 function isNodesReady(s=state){return !!s?.running&&!s.busy&&(!isTun(s)||!!s.tunEnabled)&&!serviceUnavailable}
 function formatBytesCompact(n){
  const v=Number(n)||0;
@@ -2978,25 +3002,28 @@ function renderNodesGroups(){
   actions.appendChild(testBtn);head.appendChild(actions);details.appendChild(head);
   const grid=document.createElement('div');grid.className='nodes-grid';
   for(const item of items){
-   const card=document.createElement('button');
-   card.type='button';
-   card.className='node-card'+(group.now===item.name?' selected':'');
-   card.disabled=!group.canSelect;
-   card.onclick=()=>{if(group.canSelect&&group.now!==item.name)selectNode(group.name,item.name)};
+   const card=document.createElement('div');
+   card.className='node-card'+(group.now===item.name?' selected':'')+(group.canSelect?'':' readonly');
+   if(group.canSelect){
+    card.setAttribute('role','button');card.tabIndex=0;
+    const choose=()=>{if(group.now!==item.name)selectNode(group.name,item.name)};
+    card.onclick=choose;
+    card.onkeydown=event=>{if(event.target===card&&(event.key==='Enter'||event.key===' ')){event.preventDefault();choose()}};
+   }
    const top=document.createElement('div');top.className='node-card-top';
    const n=document.createElement('span');n.className='node-name';n.textContent=item.name;top.appendChild(n);
    card.appendChild(top);
    const meta=document.createElement('div');meta.className='node-meta';
    const t=document.createElement('span');t.textContent=item.type||'节点';meta.appendChild(t);
-   const delayBtn=document.createElement('span');
+   const delayBtn=document.createElement('button');
+   delayBtn.type='button';
    const pKey='proxy:'+item.name;
    const tone=delayToneClass(item.delay);
    delayBtn.className='node-delay'+(tone?' '+tone:'');
-   delayBtn.setAttribute('role','button');delayBtn.tabIndex=0;delayBtn.title='点击测速';
+   delayBtn.title='点击测速';
+   delayBtn.disabled=nodesDelayBusy.has(pKey);
    delayBtn.textContent=nodesDelayBusy.has(pKey)?'测速…':(item.delay>0?item.delay+' ms':'测速');
-   const triggerDelay=event=>{event.preventDefault();event.stopPropagation();if(!nodesDelayBusy.has(pKey))testNodeDelay('proxy',item.name)};
-   delayBtn.onclick=triggerDelay;
-   delayBtn.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){triggerDelay(event)}};
+   delayBtn.onclick=event=>{event.preventDefault();event.stopPropagation();if(!nodesDelayBusy.has(pKey))testNodeDelay('proxy',item.name)};
    meta.appendChild(delayBtn);
    card.appendChild(meta);grid.appendChild(card);
   }
@@ -3011,7 +3038,7 @@ async function loadNodesProxies(){
   const data=await api('/api/nodes/proxies');
   if(seq!==nodesRequestSeq)return;
   nodesGroups=Array.isArray(data?.groups)?data.groups:[];
-  nodesLoaded=true;
+  nodesLoaded=true;nodesTabLoaded.add('proxies');
   const errEl=$opt('nodesError');if(errEl)errEl.textContent='';
   renderNodesGroups();
  }catch(e){
@@ -3021,19 +3048,24 @@ async function loadNodesProxies(){
  }
 }
 async function selectNode(group,name){
+ const seq=(nodesSelectSeq.get(group)||0)+1;
+ nodesSelectSeq.set(group,seq);
  try{
   await api('/api/nodes/select',{method:'PUT',body:JSON.stringify({group,name})});
+  if(nodesSelectSeq.get(group)!==seq||!isNodesReady())return;
   for(const g of nodesGroups){if(g.name===group)g.now=name}
   renderNodesGroups();
   toast(`已切换「${group}」→ ${name}`,'success');
- }catch(e){toast(e.message,'error')}
+ }catch(e){if(nodesSelectSeq.get(group)===seq)toast(e.message,'error')}
 }
 async function testNodeDelay(kind,name){
  const key=kind+':'+name;
  if(nodesDelayBusy.has(key))return;
+ const sessionSeq=nodesRequestSeq;
  nodesDelayBusy.add(key);renderNodesGroups();
  try{
   const res=await api('/api/nodes/delay',{method:'POST',body:JSON.stringify({kind,name})});
+  if(sessionSeq!==nodesRequestSeq||!isNodesReady())return;
   if(kind==='proxy'){
    const d=Number(res?.delay)||0;
    for(const g of nodesGroups){for(const item of g.all){if(item.name===name)item.delay=d}}
@@ -3043,14 +3075,16 @@ async function testNodeDelay(kind,name){
    let okCount=0;
    for(const g of nodesGroups){
     for(const item of g.all){
-     if(Object.hasOwn(delays,item.name)){item.delay=Number(delays[item.name])||0;if(item.delay>0)okCount++}
-     else if(g.name===name){item.delay=0}
+     if(Object.hasOwn(delays,item.name)){
+      item.delay=Number(delays[item.name])||0;
+      if(g.name===name&&item.delay>0)okCount++;
+     }else if(g.name===name){item.delay=0}
     }
    }
-   toast(`「${name}」整组测速完成（${okCount} 个可用）`,'success');
+   toast(`「${name}」整组测速完成（${okCount} 个可用）`,okCount>0?'success':'');
   }
- }catch(e){toast(e.message,'error')}
- finally{nodesDelayBusy.delete(key);renderNodesGroups()}
+ }catch(e){if(sessionSeq===nodesRequestSeq)toast(e.message,'error')}
+ finally{nodesDelayBusy.delete(key);if(sessionSeq===nodesRequestSeq)renderNodesGroups()}
 }
 function renderConnectionsList(){
  const list=$opt('connList'),summary=$opt('connSummary'),select=$opt('connGroupFilter');
@@ -3113,7 +3147,7 @@ async function loadNodesConnections(){
  try{
   const data=await api('/api/nodes/connections');
   if(seq!==connRequestSeq)return;
-  connSnapshot=data;
+  connSnapshot=data;nodesTabLoaded.add('connections');
   const errEl=$opt('connError');if(errEl)errEl.textContent='';
   renderConnectionsList();
  }catch(e){
@@ -3130,6 +3164,7 @@ function renderNodesLogs(){
  const vp=$opt('nodesLogViewport'),summary=$opt('nodesLogSummary');
  if(!vp)return;
  const wasAtBottom=vp.scrollHeight-vp.scrollTop-vp.clientHeight<=24;
+ const prevScrollTop=vp.scrollTop;
  const q=($opt('nodesLogSearch')?.value||'').trim().toLowerCase();
  const visible=nodesLogEntries.filter(e=>e.seq>nodesLogClearedSeq);
  const filtered=visible.filter(e=>{
@@ -3167,6 +3202,7 @@ function renderNodesLogs(){
  vp.textContent='';
  vp.appendChild(frag);
  if(wasAtBottom)vp.scrollTop=vp.scrollHeight;
+ else vp.scrollTop=prevScrollTop;
 }
 async function loadNodesLogs(full=false){
  if(!isNodesReady()||nodesLogLoading)return;
@@ -3176,18 +3212,21 @@ async function loadNodesLogs(full=false){
   const since=full?0:nodesLogLatestSeq;
   const data=await api(`/api/nodes/logs?since=${since}&limit=500`);
   if(seq!==nodesLogRequestSeq)return;
+  const prevMode=nodesLogMode;
   nodesLogMode=data?.mode||'';
   const incoming=Array.isArray(data?.entries)?data.entries:[];
+  let changed=full||!!data?.reset||incoming.length>0||prevMode!==nodesLogMode||!nodesTabLoaded.has('logs');
   if(full||data?.reset){
    nodesLogEntries=incoming;
-   if(data?.reset)nodesLogClearedSeq=0;
+   nodesLogClearedSeq=0;
   }else if(incoming.length){
    nodesLogEntries=nodesLogEntries.concat(incoming);
    if(nodesLogEntries.length>1000)nodesLogEntries=nodesLogEntries.slice(nodesLogEntries.length-1000);
   }
+  nodesTabLoaded.add('logs');
   if(typeof data?.latestSeq==='number')nodesLogLatestSeq=data.latestSeq;
   const errEl=$opt('nodesLogError');if(errEl)errEl.textContent='';
-  renderNodesLogs();
+  if(changed)renderNodesLogs();
  }catch(e){
   const errEl=$opt('nodesLogError');if(seq===nodesLogRequestSeq&&errEl)errEl.textContent=e.message;
  }finally{
@@ -3260,7 +3299,7 @@ async function loadNodesRules(){
   const qs=params.toString();
   const data=await api('/api/nodes/rules'+(qs?'?'+qs:''));
   if(seq!==nodesRulesRequestSeq)return;
-  nodesRulesData=data;
+  nodesRulesData=data;nodesTabLoaded.add('rules');
   const errEl=$opt('nodesRulesError');if(errEl)errEl.textContent='';
   renderNodesRules();
  }catch(e){
@@ -3278,12 +3317,16 @@ function loadActiveNodesTab(fullLogs=false){
 function syncNodesViewState(reload=false){
  renderNodesVisibility();
  if(!isNodesReady()){
+  nodesRequestSeq++;connRequestSeq++;nodesLogRequestSeq++;nodesRulesRequestSeq++;nodesSelectSeq.clear();
+  nodesLoading=false;connLoading=false;nodesLogLoading=false;nodesRulesLoading=false;
+  nodesDelayBusy.clear();nodesTabLoaded.clear();
   nodesGroups=[];nodesLoaded=false;nodesOpenGroups.clear();nodesOpenInitialized=false;connSnapshot=null;nodesLogEntries=[];nodesLogLatestSeq=0;nodesLogClearedSeq=0;nodesRulesData=null;
   for(const id of ['nodesGroupList','connList','nodesLogViewport','nodesRulesList']){const el=$opt(id);if(el)el.textContent=''}
+  renderNodesVisibility();
   return;
  }
- if(activeView==='nodesView'&&(reload||!nodesLoaded)){
-  loadActiveNodesTab(reload);
+ if(activeView==='nodesView'&&(reload||!nodesTabLoaded.has(nodesSubTab))){
+  loadActiveNodesTab(reload&&nodesSubTab==='logs');
  }
 }
 {

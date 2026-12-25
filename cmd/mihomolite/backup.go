@@ -701,6 +701,11 @@ func (a *Application) importBackup(data []byte) error {
 		if doc.ActiveID != "" {
 			return errInvalidBackup
 		}
+		if overrides.Global != "" {
+			if a.validateBackupYAMLWithOverrides([]byte(defaultConfig), "", []CustomRule{}, &overrides) != nil {
+				return errInvalidBackup
+			}
+		}
 	} else if !seen[doc.ActiveID] {
 		return errInvalidBackup
 	}
@@ -725,9 +730,10 @@ func (a *Application) importBackup(data []byte) error {
 	}
 	ruleBytes = append(ruleBytes, '\n')
 	overrideBytes, err := json.MarshalIndent(overrides, "", "  ")
-	if err != nil {
+	if err != nil || len(overrideBytes)+1 > maxOverrideStoreBytes {
 		return errInvalidBackup
 	}
+	overrideBytes = append(overrideBytes, '\n')
 	changes := map[string]backupFileChange{}
 	managed, err := managedProfilePaths(a.dataDir)
 	if err != nil {
@@ -802,12 +808,25 @@ func (a *Application) importBackup(data []byte) error {
 }
 
 func (a *Application) settingsWithProfileName(name string) ([]byte, error) {
-	settings := Settings{}
+	settings := Settings{Listen: "127.0.0.1:17653"}
 	path := filepath.Join(a.baseDir, "launcher.json")
 	raw, err := os.ReadFile(path)
 	if err == nil {
 		if json.Unmarshal(raw, &settings) != nil {
 			return nil, errInvalidBackup
+		}
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal(raw, &rawMap) == nil && rawMap != nil {
+			encodedName, marshalErr := json.Marshal(name)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			rawMap["configName"] = encodedName
+			encoded, marshalErr := json.MarshalIndent(rawMap, "", "  ")
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			return append(encoded, '\n'), nil
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		if a.config != nil {

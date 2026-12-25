@@ -22,8 +22,8 @@ func (a *Application) migrateLegacySource() error {
 	if err := atomicWrite(a.profileContentPath(id), content, 0o600); err != nil {
 		return err
 	}
-	name := a.config.ConfigName
-	if name == "" {
+	name, nameErr := normalizeProfileName(a.config.ConfigName)
+	if nameErr != nil || name == "" {
 		name = "本地 YAML 配置"
 	}
 	now := time.Now().Format(time.RFC3339)

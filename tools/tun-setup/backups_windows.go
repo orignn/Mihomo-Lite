@@ -135,6 +135,13 @@ func recordBackupReceipt(stage, version string, before map[string]bool, hashes m
 	if err != nil || len(entries) != len(expected) {
 		return errBackup
 	}
+	if trusted {
+		// Normalize stage/setupName owner & ACL before openBackupFile validates
+		// trustedBackupACL (needed under GPO "Default owner = Object creator").
+		if err := setInstalledACL(filepath.Join(stage, setupName)); err != nil {
+			return errBackup
+		}
+	}
 	receipt := backupReceipt{Schema: 1, Stage: filepath.Base(stage), Version: version, CompletedAt: completed.UTC()}
 	for _, entry := range entries {
 		if !expected[entry.Name()] {

@@ -170,6 +170,9 @@ func (p *panelLifecycleProxy) observeConfigResponse(response *http.Response) err
 }
 
 func (p *panelLifecycleProxy) Close() error {
+	if p.tracker != nil {
+		_ = p.tracker.Close()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := p.server.Shutdown(ctx)

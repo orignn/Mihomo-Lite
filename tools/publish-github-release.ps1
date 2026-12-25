@@ -9,6 +9,7 @@ param(
     [switch]$PassThru
 )
 $ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 $repository = 'orignn/Mihomo-Lite'
 function Read-GRJson([string]$Path, [long]$Limit=16777216) {
     $f = Get-Item -LiteralPath $Path -Force
@@ -60,7 +61,7 @@ function Assert-GRZIP([string]$Path, $Manifest) {
             if($name.EndsWith('/')){continue}
             if(-not $seen.Add($name) -or -not $expected.ContainsKey($name) -or $entry.Length -ne $expected[$name].size){throw 'ZIP inventory/size mismatch.'}
             $allowedFixed=@('MihomoLite/MihomoLite.exe','MihomoLite/runtime/mihomo.exe','MihomoLite/data/geoip.metadb','MihomoLite/data/geosite.dat','MihomoLite/data/geoip.dat','MihomoLite/example.yaml','MihomoLite/README.md','MihomoLite/docs/DEVELOPMENT.md','MihomoLite/docs/RELEASE.md','MihomoLite/docs/CHANGELOG.md','MihomoLite/docs/THIRD-PARTY.md')
-            $isUI=$name.StartsWith('MihomoLite/data/ui/',[StringComparison]::Ordinal) -and $name -match '\.(?i:html|js|css|json|webmanifest|svg|png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|txt|md|map|wasm)$'
+            $isUI=$name.StartsWith('MihomoLite/data/ui/',[StringComparison]::Ordinal) -and $name -match '\.(?i:html|js|css|json|webmanifest|svg|png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|txt|md|map|wasm|avif)$'
             if($allowedFixed -cnotcontains $name -and -not $notices.ContainsKey($name) -and -not $isUI){throw 'ZIP payload is outside the public whitelist.'}
             if($name -match '(?i)(^|/)(?:profiles|logs|\.cache|cache|Crashpad|Local Storage|Session Storage|IndexedDB)(/|$)|/(?:launcher\.json|profiles\.json|custom-rules\.json|source\.ya?ml|runtime\.ya?ml)(?:$|\.)'){throw 'Private data is forbidden in a release ZIP.'}
             $stream=$entry.Open();$sha=[Security.Cryptography.SHA256]::Create()
@@ -81,10 +82,10 @@ function Assert-GRZIP([string]$Path, $Manifest) {
 }
 function Invoke-GRApi([string]$Method,[string]$URL,$Body=$null,[string]$File='',[switch]$AllowNotFound) {
     if(-not $Publish){throw 'Release network writes require explicit Publish.'}
-    if($URL -cnotmatch '\Ahttps://(?:api\.github\.com/repos/orignn/Mihomo-Lite/(?:releases(?:\?per_page=100|/tags/v[0-9]+\.[0-9]+\.[0-9]+|/[0-9]+)?|git/(?:ref/tags/v[0-9]+\.[0-9]+\.[0-9]+|tags/[0-9a-f]{40}))|uploads\.github\.com/repos/orignn/Mihomo-Lite/releases/[0-9]+/assets\?name=[A-Za-z0-9._-]+)\z'){throw 'Untrusted release API location.'}
+    if($URL -cnotmatch '\Ahttps://(?:api\.github\.com/repos/orignn/Mihomo-Lite/(?:releases(?:\?per_page=100(?:&page=[0-9]+)?|/tags/v[0-9]+\.[0-9]+\.[0-9]+|/[0-9]+)?|git/(?:ref/tags/v[0-9]+\.[0-9]+\.[0-9]+|tags/[0-9a-f]{40}))|uploads\.github\.com/repos/orignn/Mihomo-Lite/releases/[0-9]+/assets\?name=[A-Za-z0-9._-]+)\z'){throw 'Untrusted release API location.'}
     $headers=@{Authorization='Bearer '+$env:GH_TOKEN;Accept='application/vnd.github+json';'User-Agent'='MihomoLite-Release-Publisher';'X-GitHub-Api-Version'='2022-11-28'}
     $request=@{Uri=$URL;Method=$Method;Headers=$headers;MaximumRedirection=0;TimeoutSec=300;ErrorAction='Stop';Verbose=$false;Debug=$false}
-    if($File){$request.InFile=$File;$request.ContentType='application/octet-stream'}elseif($null -ne $Body){$request.Body=($Body|ConvertTo-Json -Depth 8 -Compress);$request.ContentType='application/json'}
+    if($File){$request.InFile=$File;$request.ContentType='application/octet-stream'}elseif($null -ne $Body){$request.Body=[Text.Encoding]::UTF8.GetBytes(($Body|ConvertTo-Json -Depth 8 -Compress));$request.ContentType='application/json; charset=utf-8'}
     try{return Invoke-RestMethod @request}catch{if($AllowNotFound -and $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404){return $null};throw 'GitHub release request failed; inspect the draft in GitHub before retrying (credentials/redirect details suppressed).'}
 }
 
@@ -120,8 +121,12 @@ $ref=Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/git/ref/tag
 if($ref){$object=$ref.object;for($i=0;$object.type -ceq 'tag' -and $i -lt 5;$i++){$object=(Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/git/tags/'+$object.sha)).object};if($object.type -cne 'commit' -or $object.sha -cne $ExpectedCommit){throw 'Existing tag identifies another commit; no tag will be replaced.'}}
 $existing=Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/releases/tags/'+$tag) -AllowNotFound
 if($existing){throw 'A release with this tag already exists; do not overwrite or automatically retry uploads.'}
-$listedReleases=@(Invoke-GRApi GET ('https://api.github.com/repos/'+$repository+'/releases?per_page=100'))
-if(@($listedReleases | Where-Object { $_ -and $_.tag_name -ceq $tag }).Count -gt 0){throw 'A draft or published release with this tag already exists; inspect GitHub before retrying.'}
+for($page=1;$page -le 20;$page++){
+    $pageUrl=if($page -eq 1){'https://api.github.com/repos/'+$repository+'/releases?per_page=100'}else{'https://api.github.com/repos/'+$repository+'/releases?per_page=100&page='+$page}
+    $listedReleases=@(Invoke-GRApi GET $pageUrl)
+    if(@($listedReleases | Where-Object { $_ -and $_.tag_name -ceq $tag }).Count -gt 0){throw 'A draft or published release with this tag already exists; inspect GitHub before retrying.'}
+    if($listedReleases.Count -lt 100){break}
+}
 $release=Invoke-GRApi POST ('https://api.github.com/repos/'+$repository+'/releases') @{tag_name=$tag;target_commitish=$ExpectedCommit;name=('Mihomo Lite '+$tag);body=[IO.File]::ReadAllText((Join-Path $dir 'RELEASE_NOTES.md'));draft=$true;prerelease=$false}
 if(-not(Test-GRSize $release.id) -or $release.tag_name -cne $tag -or $release.draft -cne $true){throw 'Unexpected release creation receipt; inspect GitHub before any retry.'}
 $releaseID=[long]$release.id

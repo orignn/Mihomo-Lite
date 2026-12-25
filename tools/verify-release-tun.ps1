@@ -18,7 +18,9 @@ function Assert-ReleaseTunBundle {
     # releases take the independently reviewed retention-enabled installer.
     if ($Version -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+)(?:-[A-Za-z0-9._-]+)?$') { throw 'Invalid TUN release version format.' }
     $baseVersion = [version]$Matches[1]
-    $trustedSetup = if ($baseVersion -ge [version]'0.6.68') {
+    $trustedSetup = if ($baseVersion -ge [version]'0.6.72') {
+        'ea7151a7bae7fbf6baa5d10d1e9822ddc91a07cb9c86a7f9c8216c09741ebccc'
+    } elseif ($baseVersion -ge [version]'0.6.68') {
         '6a19b377cfa08540672da4a055a3e0c54a4ea46aa974186aa9dbe972920286b0'
     } elseif ($baseVersion -ge [version]'0.6.58') {
         'a13129f3590820efb65e93d7a1195b6ae81f58e73b1fe7a2418b6ba4ff847f6b'

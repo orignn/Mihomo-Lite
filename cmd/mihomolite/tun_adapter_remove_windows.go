@@ -73,7 +73,7 @@ func readDeviceNetCfgInstanceID(devInfo windows.DevInfo, devData *windows.DevInf
 // from NDIS tombstones or LWF filter sub-interfaces in GAA_FLAG_INCLUDE_ALL_INTERFACES.
 func isWintunDevicePresent(guid string) (bool, error) {
 	if !validTunGUID(guid) {
-		return false, nil
+		return false, errors.New("无效的 TUN 接口 GUID")
 	}
 	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "SWD", 0, windows.DIGCF_PRESENT, 0, "")
 	if err != nil {

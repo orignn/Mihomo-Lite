@@ -541,28 +541,38 @@ func (p *WindowsProxy) KeepCurrentProxy() error {
 	return nil
 }
 
+func stripRecoverySchemePrefix(value string) string {
+	lower := strings.ToLower(value)
+	for _, prefix := range []string{"http://", "https://", "socks://", "socks5://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return value[len(prefix):]
+		}
+	}
+	return value
+}
+
 func proxyUsesRecoveryEndpoint(s proxySnapshot, endpoint string) bool {
 	if s.enabled == 0 || endpoint == "" {
 		return false
 	}
-	// Conservative about WinINet's protocol-specific proxy list and loopback aliases.
-	if strings.Contains(strings.ToLower(s.server), strings.ToLower(endpoint)) {
-		return true
-	}
-	_, port, err := splitRecoveryProxy(endpoint)
+	endHost, port, err := splitRecoveryProxy(endpoint)
 	if err != nil {
 		return true
 	}
 	for _, entry := range strings.Split(s.server, ";") {
 		value := strings.TrimSpace(entry)
+		if value == "" {
+			continue
+		}
 		if _, tail, found := strings.Cut(value, "="); found {
 			value = strings.TrimSpace(tail)
 		}
-		for _, prefix := range []string{"http://", "https://", "socks://", "socks5://"} {
-			value = strings.TrimPrefix(value, prefix)
+		value = stripRecoverySchemePrefix(value)
+		if strings.EqualFold(value, endpoint) {
+			return true
 		}
-		host, p, err := splitRecoveryProxy(value)
-		if err == nil && p == port && (strings.EqualFold(host, "localhost") || host == "::1" || strings.HasPrefix(host, "127.")) {
+		host, p, parseErr := splitRecoveryProxy(value)
+		if parseErr == nil && p == port && (strings.EqualFold(host, endHost) || strings.EqualFold(host, "localhost") || host == "::1" || strings.HasPrefix(host, "127.")) {
 			return true
 		}
 	}

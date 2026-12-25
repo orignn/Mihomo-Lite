@@ -152,7 +152,36 @@ func (p *WindowsProxy) Enable(server, bypass string) error {
 		return errProxyOwnership
 	}
 	if err := p.backend.Write(next); err != nil {
-		return rollback(errors.New("写入 Windows 代理设置失败"))
+		// Write updates five registry values sequentially; a mid-write failure
+		// can leave a hybrid snapshot matching neither original nor owned.
+		// Ownership was already verified against latest == current above, so
+		// restore the pre-write original directly before clearing state.
+		restoreErr := p.backend.Write(*original)
+		if restoreErr == nil {
+			s := *original
+			srv, byp := s.server, s.bypass
+			if s.enabled == 0 || srv == "" {
+				srv = ""
+			}
+			restoreErr = p.backend.Apply(srv, byp)
+		}
+		if restoreErr == nil {
+			p.original = prevOriginal
+			p.owned = prevOwned
+			if p.store != nil {
+				if prevRecord != nil {
+					_ = p.saveRecordLocked(prevRecord)
+				} else {
+					_ = p.saveRecordLocked(nil)
+				}
+			}
+			cause := errors.New("写入 Windows 代理设置失败")
+			p.lastError = cause.Error()
+			return cause
+		}
+		cause := errors.Join(errors.New("写入 Windows 代理设置失败"), fmt.Errorf("恢复原系统代理失败: %w", restoreErr))
+		p.lastError = cause.Error()
+		return cause
 	}
 	if err := p.backend.Apply(server, bypass); err != nil {
 		return rollback(errors.New("通知 Windows 代理变更失败"))

@@ -81,6 +81,14 @@ func checkTunLauncherPrivilege() error {
 	return nil
 }
 
+type tunCleanupIdentityError struct {
+	err      error
+	identity tunSessionIdentity
+}
+
+func (e tunCleanupIdentityError) Error() string { return e.err.Error() }
+func (e tunCleanupIdentityError) Unwrap() error { return e.err }
+
 func startNativeTun(ctx context.Context, _ string, adapter string, config []byte) (*tunProcess, error) {
 	if err := checkTunLauncherPrivilege(); err != nil {
 		return nil, err
@@ -243,7 +251,12 @@ func startNativeTun(ctx context.Context, _ string, adapter string, config []byte
 	}
 	pid, luid, ok := decodeTunReady(ready)
 	if !ok || ctx.Err() != nil {
-		return fail(tunExitError(tunExitFailed))
+		proc, err := fail(tunExitError(tunExitFailed))
+		if ok && luid != 0 && err != nil && errors.Is(err, errTunCleanup) {
+			guid, _ := findTunAdapterExactGUID(tunSessionIdentity{adapter: adapter, luid: luid})
+			err = tunCleanupIdentityError{err: err, identity: tunSessionIdentity{adapter: adapter, luid: luid, guid: guid}}
+		}
+		return proc, err
 	}
 	sessionDone := make(chan struct{})
 	stop := make(chan struct{}, 1)

@@ -19,7 +19,7 @@
   const settingKeys = ['autoStart', 'silentStart'];
   const ui = Object.fromEntries([
     'trayCard', 'pill', 'pillText', 'ver', 'profileLabel', 'profileName', 'portInfo', 'stateHint',
-    'openPanel', 'toggleBtn', 'modeSystem', 'modeTun', 'settingsGroup', ...settingKeys, 'reconnectBtn',
+    'openPanel', 'toggleBtn', 'modeSystem', 'modeTun', 'tunSetupBtn', 'tunSetupText', 'settingsGroup', ...settingKeys, 'reconnectBtn',
     'openLauncher', 'quitApp', 'quitConfirm', 'confirmQuit', 'cancelQuit',
     'actionStatus', 'previewNotice', 'footText',
   ].map(id => [id, document.getElementById(id)]));
@@ -93,6 +93,7 @@
       mode: raw.connectionMode, tun, running: raw.running, busy: raw.busy,
       pid: Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : null,
       canConnect: raw.canConnect === true, canDisconnect: raw.canDisconnect === true,
+      canRepairTun: raw.canRepairTun === true, tunSetupRunning: raw.tunSetupRunning === true,
       proxyEnabled: raw.proxyEnabled === true, tunEnabled: raw.tunEnabled === true,
       hasPanelURL: raw.hasPanelURL === true, hasConfig: raw.hasConfig === true,
       profilePending: raw.profilePending === true,
@@ -104,6 +105,7 @@
       proxyIssue: !tun && !!text(raw.proxyError), connectionIssue: !!text(raw.connectionError),
       tunCleanupPending: tun && raw.tunCleanupPending === true,
       tunCleanupBlocked: tun && raw.tunCleanupBlocked === true,
+      tunInstallRequired: tun && raw.tunInstallRequired === true,
       diagnosticIssue: !!text(raw.lastError) || (!tun && !!text(retry.error)),
       componentIssue: raw.coreReady === false || (!tun && raw.panelReady === false),
       settings: Object.fromEntries(settingKeys.map(key => [key, boolean(raw[key])])),
@@ -147,9 +149,11 @@
     if (s.retryWaiting) return ['retry-waiting', '等待自动重连', 'warn'];
     if (s.retryActive) return ['retrying', '正在自动重连', 'warn'];
     if (choice.kind === 'cancel-tun') return ['tun-starting', '正在启动 TUN', 'warn'];
+    if (s.tunSetupRunning) return ['busy', '准备 TUN 组件…', 'warn'];
     if (s.busy) return ['busy', '处理中…', 'warn'];
     if (s.tunCleanupPending) return ['busy', 'TUN 回收中…', 'warn'];
     if (s.tunCleanupBlocked) return ['attention', 'TUN 清理待确认', 'warn'];
+    if (s.tunInstallRequired) return ['attention', '需安装 TUN 组件', 'warn'];
     if (s.proxyIssue) return ['attention', '系统代理待检查', 'warn'];
     if (s.connectionIssue) return ['attention', s.tun ? 'TUN 待检查' : '连接待检查', 'warn'];
     if (s.retryExhausted) return ['attention', '自动重连已停止', 'warn'];
@@ -162,10 +166,11 @@
     return ['disconnected', '未连接', ''];
   }
 
-  const canUseDesktop = () => !!capability && !desktopPending && !quitting && !pending;
+  const canUseDesktop = () => !!capability && !desktopPending && !quitting && (!pending || pending.kind === 'tun-setup');
   const canWrite = kind => !!capability && available && !desktopPending && !quitting &&
     (!pending || (kind === 'cancel-tun' && pending.kind === 'connect' && pending.sent));
   const canSwitchMode = s => !s.running && !s.busy && !s.retryActive;
+  const canRepairTun = s => s.tun && s.canRepairTun && !s.running && !s.busy && !s.tunSetupRunning && !s.retryActive;
   const canOpenPanel = s => s.running && !s.busy && s.hasPanelURL && (!s.tun || s.tunEnabled);
   const canReconnect = s => !s.tun && s.running && !s.busy && !s.retryActive;
 
@@ -183,7 +188,9 @@
     setText(ui.portInfo, !s ? '仅监听本机' : s.tun ? 'TUN 虚拟网卡模式' :
       s.running && s.mixedPort ? `混合端口：127.0.0.1:${s.mixedPort}` : '连接就绪后显示本机混合端口');
     setText(ui.stateHint, !s && outage ? '管理服务状态待确认。请检查启动器，勿据此判断代理已恢复。' :
+      s?.tunSetupRunning ? '正在安装／修复 TUN 组件，请处理 Windows 权限提示。' :
       s?.tunCleanupPending ? 'TUN 内核已退出，正在后台确认虚拟网卡回收；确认后自动解除锁止。' :
+      s?.tunInstallRequired ? '未找到匹配的受保护 TUN 组件，请先点击下方「安装／修复 TUN 组件」。' :
       kind === 'attention' || s?.diagnosticIssue ? inspectMessage : '');
     setText(ui.footText, !s ? '仅监听本机' : s.tun ? '仅监听本机 · TUN 连接需按 Windows 提示确认' : '仅监听本机 · 系统代理模式');
 
@@ -196,6 +203,11 @@
     ui.modeSystem.checked = s?.mode === 'system';
     ui.modeTun.checked = s?.mode === 'tun';
     ui.modeSystem.disabled = ui.modeTun.disabled = !s || !canWrite('mode') || !canSwitchMode(s);
+    const tunSetupBusy = s?.tunSetupRunning || pending?.kind === 'tun-setup';
+    ui.tunSetupBtn.hidden = !s || !s.tun || (s.running && !tunSetupBusy);
+    ui.tunSetupBtn.disabled = !s || !canWrite('tun-setup') || !canRepairTun(s);
+    ui.tunSetupBtn.dataset.tone = s?.tunInstallRequired && !tunSetupBusy ? 'warning' : '';
+    setText(ui.tunSetupText, tunSetupBusy ? '正在安装／修复 TUN 组件…' : '安装／修复 TUN 组件');
     for (const key of settingKeys) {
       ui[key].checked = state?.settings[key] === true;
       ui[key].disabled = !s || !canWrite('setting') || s.busy || s.settings[key] === null;
@@ -216,13 +228,13 @@
 
   class RejectedRequest extends Error {}
 
-  async function request(path, method = 'GET', body) {
+  async function request(path, method = 'GET', body, timeoutMs = 5000) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const headers = {};
       if (method !== 'GET') {
-        headers['Content-Type'] = 'application/json';
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
         headers['X-Mihomo-Lite'] = '1';
       }
       if (path === desktopURL) {
@@ -236,7 +248,7 @@
       if (!response.ok) throw new RejectedRequest();
       return path === desktopURL ? null : await response.json();
     } finally {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -276,9 +288,12 @@
       }
       atSend = revision;
       operation.sent = true;
-      const result = await request(intent.path, intent.method, intent.body);
+      const result = await request(intent.path, intent.method, intent.body, intent.timeoutMs);
       if (pending !== operation || beforeOutage !== outage || intent.path === desktopURL) return;
-      if (atSend === revision) {
+      if (intent.onSuccess) intent.onSuccess(result);
+      if (intent.readback === null) {
+        await refreshState();
+      } else if (atSend === revision) {
         const next = intent.readback ? intent.readback(result) : snapshot(result);
         publish(next);
       } else {
@@ -380,6 +395,21 @@
 
   ui.modeSystem.addEventListener('change', () => { if (ui.modeSystem.checked) return selectMode('system'); });
   ui.modeTun.addEventListener('change', () => { if (ui.modeTun.checked) return selectMode('tun'); });
+  ui.tunSetupBtn.addEventListener('click', () => {
+    if (!available) return;
+    return perform({
+      kind: 'tun-setup',
+      path: '/api/tun/setup',
+      method: 'POST',
+      timeoutMs: 0,
+      stillValid: s => canRepairTun(s),
+      readback: null,
+      onSuccess(result) {
+        if (typeof result?.message !== 'string' || !result.message) throw new Error('Invalid tun setup response');
+        actionMessage = 'TUN 组件已就绪，未启动 TUN。';
+      },
+    });
+  });
   for (const key of settingKeys) ui[key].addEventListener('change', () => changeSetting(key));
   ui.toggleBtn.addEventListener('click', toggleConnection);
   ui.reconnectBtn.addEventListener('click', () => {
@@ -425,16 +455,35 @@
   render();
   if (capability && window.ResizeObserver) new window.ResizeObserver(reportLayout).observe(ui.trayCard);
 
-  const events = new EventSource('/api/events');
-  events.addEventListener('state', event => {
-    try {
-      const next = snapshot(JSON.parse(event.data));
-      streamInterrupted = false;
-      publish(next);
-    } catch {
-      loseState(true);
+  let events = null;
+  let eventReconnectTimer = null;
+  function connectEvents() {
+    if (events) {
+      try { events.close(); } catch { /* Ignore close errors. */ }
     }
-  });
-  events.addEventListener('error', () => loseState(true));
+    const source = new EventSource('/api/events');
+    events = source;
+    source.addEventListener('state', event => {
+      if (events !== source) return;
+      try {
+        const next = snapshot(JSON.parse(event.data));
+        streamInterrupted = false;
+        publish(next);
+      } catch {
+        loseState(true);
+      }
+    });
+    source.addEventListener('error', () => {
+      if (events !== source) return;
+      loseState(true);
+      if (source.readyState === 2 && eventReconnectTimer === null) {
+        eventReconnectTimer = setTimeout(() => {
+          eventReconnectTimer = null;
+          connectEvents();
+        }, 1500);
+      }
+    });
+  }
+  connectEvents();
   void refreshState();
 })();

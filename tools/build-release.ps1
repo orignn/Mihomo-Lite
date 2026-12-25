@@ -98,6 +98,16 @@ try {
     $before = Get-PipelineProtectedState -IncludePublication:$protectPublication
     Stop-BuildStage $active; $active = $null
     if ($Publish -or $PackageOnly) {
+        if ($NoticeManifest) {
+            if ($NoticeManifest -cnotmatch '^\.cache/downloads/release-notices-[A-Za-z0-9._-]+/notices\.json$' -or -not (Test-Path -LiteralPath (Get-PipelinePath $NoticeManifest) -PathType Leaf)) {
+                throw "Preflight failed before promotion: invalid or missing -NoticeManifest '$NoticeManifest'."
+            }
+        }
+        if ($TunBundleRoot) {
+            if (-not $TunBundleRoot.Replace('\','/').StartsWith('.cache/package/', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath (Get-PipelinePath $TunBundleRoot) -PathType Container)) {
+                throw "Preflight failed before promotion: invalid or missing -TunBundleRoot '$TunBundleRoot'."
+            }
+        }
         $active = Start-BuildStage $metrics 'local-geodata'
         . (Get-PipelinePath 'tools/release-geodata.ps1')
         $geo = Resolve-ReleaseGeoData -WorkspaceRoot $script:PipelineRoot -GeoDataRoot $GeoDataRoot

@@ -9,12 +9,104 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 )
+
+// Production binaries block remote subscription and TUN rule-provider requests
+// to loopback, link-local, CGNAT, Fake-IP, and RFC1918/ULA private addresses.
+// Go unit tests and isolatedtest harnesses enable loopback test servers.
+var allowNonPublicRemoteDownload = testing.Testing()
+
+var (
+	remotePrefixZero   = netip.MustParsePrefix("0.0.0.0/8")
+	remotePrefixCGNAT  = netip.MustParsePrefix("100.64.0.0/10")
+	remotePrefixFakeIP = netip.MustParsePrefix("198.18.0.0/16")
+)
+
+func isPublicRemoteIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.Is4() && (remotePrefixZero.Contains(ip) || remotePrefixCGNAT.Contains(ip) || remotePrefixFakeIP.Contains(ip)) {
+		return false
+	}
+	return true
+}
+
+func validateRemoteDownloadURL(raw string) error {
+	normalized, err := normalizeSubscriptionURL(raw)
+	if err != nil {
+		return err
+	}
+	if allowNonPublicRemoteDownload {
+		return nil
+	}
+	parsed, err := url.Parse(normalized)
+	if err != nil {
+		return err
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" || host == "localhost" || host == "localhost.localdomain" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localdomain") {
+		return errors.New("下载地址不能指向本机或局域网主机")
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if !isPublicRemoteIP(ip) {
+			return errors.New("下载地址不能指向本机、保留或私网 IP")
+		}
+	}
+	return nil
+}
+
+func configureSafeRemoteDialer(transport *http.Transport) {
+	if allowNonPublicRemoteDownload {
+		return
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if !isPublicRemoteIP(ip) {
+				return nil, errors.New("禁止连接本机、保留或私网地址")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		allowed := false
+		for _, ip := range ips {
+			if !isPublicRemoteIP(ip) {
+				continue
+			}
+			allowed = true
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if !allowed {
+			return nil, errors.New("域名解析指向本机、保留或私网地址，已拒绝连接")
+		}
+		return nil, lastErr
+	}
+}
 
 const (
 	defaultSubscriptionUserAgent = "clash-verge/v2.2.3"
@@ -534,7 +626,7 @@ func (transport subscriptionHTTPTransport) RoundTrip(req *http.Request) (*http.R
 			if parseErr != nil {
 				unsafe = true
 			} else {
-				_, validationErr := normalizeSubscriptionURL(destination.String())
+				validationErr := validateRemoteDownloadURL(destination.String())
 				unsafe = validationErr != nil || (req.URL.Scheme == "https" && destination.Scheme != "https")
 			}
 		}
@@ -547,6 +639,9 @@ func (transport subscriptionHTTPTransport) RoundTrip(req *http.Request) (*http.R
 }
 
 func downloadSubscriptionRoute(total context.Context, address string, policy subscriptionUpdatePolicy, proxy *url.URL, conditional *subscriptionDownloadCache) (subscriptionPolicyDownload, error) {
+	if err := validateRemoteDownloadURL(address); err != nil {
+		return subscriptionPolicyDownload{}, &subscriptionFetchError{Kind: "request"}
+	}
 	ctx, cancel := context.WithTimeout(total, subscriptionRouteBudget)
 	defer cancel()
 	base, ok := http.DefaultTransport.(*http.Transport)
@@ -557,11 +652,13 @@ func downloadSubscriptionRoute(total context.Context, address string, policy sub
 	transport.Proxy = nil // Never inherit the system/environment proxy in direct mode.
 	if proxy != nil {
 		transport.Proxy = http.ProxyURL(proxy)
+	} else {
+		configureSafeRemoteDialer(transport)
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: subscriptionHTTPTransport{transport: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer")
-		if _, err := normalizeSubscriptionURL(req.URL.String()); err != nil || len(via) >= 5 || (len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https") {
+		if err := validateRemoteDownloadURL(req.URL.String()); err != nil || len(via) >= 5 || (len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https") {
 			return &subscriptionFetchError{Kind: "redirect"}
 		}
 		// net/http copies original headers on redirects, even same-host changes.
@@ -626,7 +723,8 @@ func downloadSubscriptionRoute(total context.Context, address string, policy sub
 				next = &subscriptionDownloadCache{URLSHA256: subscriptionResourceHash(address), UserAgentSHA256: sha256Hex([]byte(policy.UserAgent)), ResourceSHA256: resource, ETag: etag, LastModified: modified}
 			}
 		}
-		return subscriptionPolicyDownload{Cache: next, subscriptionDownload: subscriptionDownload{Content: data, Traffic: parseSubscriptionInfo(strings.Join(resp.Header.Values("Subscription-Userinfo"), ";"), data)}}, nil
+		userinfoHeader := strings.Join(resp.Header.Values("Subscription-Userinfo"), ";")
+		return subscriptionPolicyDownload{Cache: next, subscriptionDownload: subscriptionDownload{Content: data, Traffic: parseSubscriptionInfo(userinfoHeader, data), UserinfoHeader: userinfoHeader}}, nil
 	}
 	return subscriptionPolicyDownload{}, &subscriptionFetchError{Kind: "cache"}
 }

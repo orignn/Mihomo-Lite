@@ -34,8 +34,9 @@ type subscriptionTraffic struct {
 }
 
 type subscriptionDownload struct {
-	Content []byte
-	Traffic *subscriptionTraffic
+	Content        []byte
+	Traffic        *subscriptionTraffic
+	UserinfoHeader string
 }
 
 func parseSubscriptionUserinfo(raw string) *subscriptionTraffic {

@@ -29,6 +29,13 @@ function Test-HashValue($Value, [string]$Label) {
     return $true
 }
 function Test-IsoTime($Value, [string]$Label) {
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
+            Add-Problem "$Label must be an ISO-8601 timestamp including a time zone."
+        }
+        return
+    }
+    if ($Value -is [DateTimeOffset]) { return }
     $parsed = [DateTimeOffset]::MinValue
     if ($Value -isnot [string] -or $Value -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$' -or
         -not [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
@@ -357,6 +364,7 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
         }
         $zipProblemsBefore = $script:Problems.Count
         foreach ($entry in $archive.Entries) {
+            $entryHash = $null
             $isDirectory = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
             $name = Get-SafeSegments $entry.FullName 'ZIP entry' -DirectoryEntry:$isDirectory
             if ($null -eq $name) { continue }
@@ -384,7 +392,7 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
                     Add-Problem "ZIP contains a directory outside the payload whitelist: '$name'."
                 }
             } else {
-                $isUiAsset = $name.StartsWith('MihomoLite/data/ui/', [StringComparison]::Ordinal) -and $leaf -match '\.(?i:html|js|css|json|webmanifest|svg|png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|txt|md|map|wasm)$'
+                $isUiAsset = $name.StartsWith('MihomoLite/data/ui/', [StringComparison]::Ordinal) -and $leaf -match '\.(?i:html|js|css|json|webmanifest|svg|png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|txt|md|map|wasm|avif)$'
                 if ($fixedFiles -cnotcontains $name -and -not $isUiAsset) { Add-Problem "ZIP contains a file outside the payload whitelist: '$name'." }
                 if ($requiredFiles -ccontains $name -and $entry.Length -eq 0) { Add-Problem "ZIP required payload file is empty: '$name'." }
                 if ($strongPayload) {
@@ -394,7 +402,7 @@ function Check-Zip([string]$Path, [string]$ExpectedHash, $ExpectedSize) {
                     elseif ($payloadRecords[$name].size -ne $entry.Length) { Add-Problem "ZIP file size does not match manifest.files: '$name'." }
                 }
                 # Each selected stream is opened once. Strong mode reuses the launcher's digest below.
-                if ($strongPayload -or $name -ceq 'MihomoLite/MihomoLite.exe') {
+                if ($strongPayload -or $name -ceq 'MihomoLite/MihomoLite.exe' -or $name -ceq 'MihomoLite/tun-update/MihomoLite.exe') {
                     $stream = $null; $sha = $null
                     try {
                         $stream = $entry.Open()
@@ -498,6 +506,16 @@ if ($null -ne $githubPath -and (Test-Path -LiteralPath $githubPath -PathType Con
 $cachePath = Get-SafeWorkspacePath '.cache' '.cache'
 if ($null -ne $cachePath -and (Test-Path -LiteralPath $cachePath -PathType Container)) {
     Check-Whitelist $cachePath @('build', 'tests', 'toolchain', 'downloads', 'package') @('README.md') '.cache'
+}
+$docsPath = Get-SafeWorkspacePath 'docs' 'docs'
+if ($null -ne $docsPath -and (Test-Path -LiteralPath $docsPath -PathType Container)) {
+    foreach ($docEntry in @(Get-ChildItem -LiteralPath $docsPath -Force -ErrorAction SilentlyContinue)) {
+        if (($docEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Add-Problem "docs/ contains a reparse point: '$($docEntry.Name)'."
+        } elseif (-not $docEntry.PSIsContainer -and $docEntry.Name -match '\.(?i:ya?ml)$') {
+            Add-Problem "docs/ contains a stray YAML configuration file (archive it instead): '$($docEntry.Name)'."
+        }
+    }
 }
 
 $binaryPath = Get-SafeWorkspacePath $layout.binary 'Daily launcher'

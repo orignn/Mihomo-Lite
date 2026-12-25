@@ -205,14 +205,20 @@ function Assert-NoKnownSkippedBuild {
     param([string]$BinaryHash)
     $buildDirectory = Get-PackagePath '.cache/build'
     if (-not (Test-Path -LiteralPath $buildDirectory -PathType Container)) { return }
+    $skippedManifest = $null
+    $hasPassed = $false
     foreach ($item in (Get-ChildItem -LiteralPath $buildDirectory -Force)) {
         $safe = Get-PackagePath ($item.FullName.Substring($script:Workspace.Length + 1))
         if (-not $item.PSIsContainer) { continue }
         $manifestPath = Get-PackagePath ($item.FullName.Substring($script:Workspace.Length + 1) + '/build.json')
         if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { continue }
         $build = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
-        if ($build.binary -and $build.binary.sha256 -eq $BinaryHash -and $build.tests.status -ne 'passed') { throw "Refusing a known untested/failed build: $manifestPath" }
+        if ($build.binary -and $build.binary.sha256 -eq $BinaryHash) {
+            if ($build.tests -and $build.tests.status -eq 'passed') { $hasPassed = $true }
+            elseif ($null -eq $skippedManifest) { $skippedManifest = $manifestPath }
+        }
     }
+    if ($null -ne $skippedManifest -and -not $hasPassed) { throw "Refusing a known untested/failed build: $skippedManifest" }
 }
 function Get-BinaryProvenance {
     param($Binary, [string]$Version)
@@ -309,6 +315,25 @@ try {
     $geoDataInputs = @($geoSelection.records)
     $noticeSelection = Get-PackageNoticeInputs $NoticeManifest
     $noticeInputs = @($noticeSelection.records)
+    $noticeDoc = [IO.File]::ReadAllText((Get-PackagePath $NoticeManifest)) | ConvertFrom-Json
+    if ($noticeDoc.PSObject.Properties['inputs'] -and $noticeDoc.inputs -is [Array] -and $noticeDoc.inputs.Count -gt 0) {
+        foreach ($modFile in @('go.mod', 'go.sum')) {
+            $recorded = @($noticeDoc.inputs | Where-Object { $_.path -ceq $modFile })
+            if ($recorded.Count -eq 1) {
+                $actualMod = Get-PackageFileRecord (Get-PackagePath $modFile) $modFile
+                if ($recorded[0].sha256 -cne $actualMod.sha256 -or $recorded[0].size -ne $actualMod.size) {
+                    throw "Notice manifest $modFile digest disagrees with workspace $modFile; regenerate notices before packaging."
+                }
+            }
+        }
+        foreach ($geoRec in $geoDataInputs) {
+            $leaf = [IO.Path]::GetFileName($geoRec.path)
+            $recordedGeo = @($noticeDoc.inputs | Where-Object { $_.path -cmatch ('/' + [regex]::Escape($leaf) + '$') })
+            if ($recordedGeo.Count -eq 1 -and ($recordedGeo[0].sha256 -cne $geoRec.sha256 -or $recordedGeo[0].size -ne $geoRec.size)) {
+                throw "Notice manifest Geo input ($leaf) disagrees with selected Geo batch ($($geoSelection.root)); align Geo batch and notices before packaging."
+            }
+        }
+    }
     Write-Host ('Reusing verified local Geo data: ' + $geoSelection.root)
     # Public releases exclude local setup and internal history; ship only public documentation.
     $fixedInputs = @('example.yaml','README.md','docs/DEVELOPMENT.md','docs/RELEASE.md','docs/CHANGELOG.md')
@@ -320,7 +345,7 @@ try {
     # always relative to the portable ZIP, never to the workspace's app/ prefix.
     $appInputs = @($layout.binary, $layout.core, ($layout.prefix + 'data/geoip.metadb'))
     $uiFiles = @(Get-PackageSafeFiles $uiRoot | ForEach-Object { $_.Substring($script:Workspace.Length + 1).Replace('\','/') })
-    $allowedUiExt = @('.html','.htm','.js','.mjs','.cjs','.css','.map','.svg','.png','.ico','.jpg','.jpeg','.webp','.gif','.woff','.woff2','.ttf','.otf','.eot','.webmanifest','.json','.txt','.md','.wasm','.br','.gz')
+    $allowedUiExt = @('.html','.js','.css','.map','.svg','.png','.ico','.jpg','.jpeg','.webp','.gif','.woff','.woff2','.ttf','.otf','.webmanifest','.json','.txt','.md','.wasm','.avif')
     $forbiddenUiNames = @('launcher.json','profiles.json','custom-rules.json','overrides.json','proxy-recovery.dat','core.pid')
     foreach ($uiRel in $uiFiles) {
         $uiLeaf = [IO.Path]::GetFileName($uiRel).ToLowerInvariant()
@@ -397,8 +422,12 @@ try {
     if ($newRelease.Count -ne $oldRelease.Count) { throw 'Release directory changed during staging.' }
     Assert-PackageInputsUnchanged $oldRelease
     if (Test-Path -LiteralPath $finalZip) { throw 'Package appeared during staging; refusing overwrite.' }
+    $publicBuildInfo = @($info)
+    if ($publicBuildInfo.Count -gt 0 -and $publicBuildInfo[0] -match '^.+[\\/]MihomoLite\.exe(:\s*.+)$') {
+        $publicBuildInfo[0] = 'MihomoLite.exe' + $Matches[1]
+    }
     $createdAt = [datetime]::UtcNow.ToString('o')
-    $releaseManifest = [ordered]@{schemaVersion=1;version=$version;buildId=$buildId;binary=[ordered]@{path='MihomoLite/MihomoLite.exe';sha256=$binary.sha256;size=$binary.size};artifact=$artifact;createdAt=$createdAt;provenance=$provenance.provenance;sourceVerified=$provenance.sourceVerified;tests=$provenance.tests;files=@($payloadRecords | Sort-Object path);buildInfo=$info}
+    $releaseManifest = [ordered]@{schemaVersion=1;version=$version;buildId=$buildId;binary=[ordered]@{path='MihomoLite/MihomoLite.exe';sha256=$binary.sha256;size=$binary.size};artifact=$artifact;createdAt=$createdAt;provenance=$provenance.provenance;sourceVerified=$provenance.sourceVerified;tests=$provenance.tests;files=@($payloadRecords | Sort-Object path);buildInfo=$publicBuildInfo}
     $current = [ordered]@{schemaVersion=1;version=$version;buildId=$buildId;binary=$binary;provenance=$provenance.provenance;sourceVerified=$provenance.sourceVerified;tests=$provenance.tests;release=[ordered]@{path=('release/' + $zipName);sha256=$artifact.sha256;manifest='release/current.json'};recordedAt=$createdAt}
     $current.release.geoDataPolicy = 1; $releaseManifest.geoDataPolicy = 1
     $current.release.releaseNoticePolicy = 1; $releaseManifest.releaseNoticePolicy = 1

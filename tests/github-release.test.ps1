@@ -239,7 +239,7 @@ $global:GRTestUploaded=[Collections.Generic.List[object]]::new()
 $global:GRTestFinalized=$false
 function Invoke-RestMethod {
     [CmdletBinding()]
-    param([string]$Uri,[string]$Method,[hashtable]$Headers,[int]$MaximumRedirection,[int]$TimeoutSec,[string]$InFile,[string]$ContentType,[string]$Body)
+    param([string]$Uri,[string]$Method,[hashtable]$Headers,[int]$MaximumRedirection,[int]$TimeoutSec,[string]$InFile,[string]$ContentType,[object]$Body)
     $global:GRTestCalls.Add([pscustomobject]@{method=$Method;url=$Uri})
     if($MaximumRedirection -ne 0){throw 'Mock transport requires forbidden redirects to stay disabled'}
     if($Uri -notmatch '^https://(?:api|uploads)\.github\.com/repos/orignn/Mihomo-Lite/'){throw 'Unexpected endpoint in mock HTTP transport'}
@@ -259,7 +259,8 @@ function Invoke-RestMethod {
         return ,@()
     }
     if($Method -eq 'POST' -and $Uri.EndsWith('/releases')){
-        $request=$Body | ConvertFrom-Json
+        $bodyText = if ($Body -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Body) } else { [string]$Body }
+        $request=$bodyText | ConvertFrom-Json
         if($request.draft -cne $true -or $request.target_commitish -cne ('a'*40)){throw 'Release must begin as draft fixed to source revision'}
         if($global:GRTestMode -eq 'unknown-create'){throw 'Synthetic unknown creation response'}
         return [pscustomobject]@{id=123;tag_name=$request.tag_name;draft=$true}
